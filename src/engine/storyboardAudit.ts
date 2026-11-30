@@ -8,6 +8,10 @@ import type {
 } from '../types/studio';
 import { detectTimeMarkersFromNarration } from './timeMarkerEngine';
 import {
+  autoCorrectStoryboardForPursuit,
+  validateProjectAnimation,
+} from './hordePursuitEngine';
+import {
   auditWorldStateVariety,
   buildWorldStateForProject,
   containsForbiddenGraffiti,
@@ -261,6 +265,18 @@ export function auditStoryboard(project: StoryProject): StoryboardAuditIssue[] {
 
   issues.push(...auditWorldStateVariety(project));
 
+  const pursuitIssues = validateProjectAnimation(project);
+  for (const pi of pursuitIssues) {
+    issues.push({
+      id: pi.id,
+      severity: pi.severity,
+      sceneId: pi.sceneId,
+      sceneNumber: pi.sceneNumber,
+      category: 'pursuit',
+      message: pi.message,
+    });
+  }
+
   return issues;
 }
 
@@ -356,7 +372,10 @@ export function autoDiversifyStoryboard(project: StoryProject): StoryboardScene[
     });
   }
 
-  return output;
+  return autoCorrectStoryboardForPursuit({
+    ...project,
+    scenes: output,
+  });
 }
 
 export function autoDiversifyProject(project: StoryProject): StoryProject {

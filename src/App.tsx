@@ -115,7 +115,10 @@ export default function App() {
                 !p.worldState ||
                 !p.worldState.forbiddenGraffitiCleared ||
                 !p.scenes.some((s) => Boolean(s.endTitleCard)) ||
-                !p.scenes.some((s) => Boolean(s.looseBackpackStrap));
+                !p.scenes.some((s) => Boolean(s.looseBackpackStrap)) ||
+                !p.scenes.some((s) => Boolean(s.hordeConfig)) ||
+                p.scenes[0]?.hordeConfig?.pursuitStartTime !== 1 ||
+                !p.scenes.find((s) => s.sceneNumber === 49)?.zombies?.length;
               if (ecOutdated) {
                 changed = true;
                 const freshEc = createEndlessChaseProject();
@@ -430,7 +433,11 @@ export default function App() {
   const handleLaunchEndlessChase = async () => {
     const existingEc = projects.find((p) => p.id === ENDLESS_CHASE_PROJECT_ID);
     const ec =
-      existingEc && existingEc.scenes.length >= 60 && existingEc.worldState
+      existingEc &&
+      existingEc.scenes.length >= 60 &&
+      existingEc.worldState &&
+      existingEc.scenes[0]?.hordeConfig?.pursuitStartTime === 1 &&
+      Boolean(existingEc.scenes.find((s) => s.sceneNumber === 49)?.zombies?.length)
         ? existingEc
         : createEndlessChaseProject();
     await saveProject(ec);

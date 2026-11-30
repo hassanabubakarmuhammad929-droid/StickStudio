@@ -642,9 +642,73 @@ export interface StoryboardScene {
   setPiece?: SceneSetPiece;
   zombies?: SceneZombieUnit[];
   hordeSwarmCount?: number;
+  hordeConfig?: {
+    minSwarmSize?: number;
+    allowFrontAmbush?: boolean;
+    isolatedEncounter?: boolean;
+    pursuitStartTime?: number;
+  };
   watchtowerFigures?: number;
   gateOpeningProgress?: number;
   endTitleCard?: string;
+}
+
+export interface SceneWorldObstacleBox {
+  id: string;
+  kind: 'vehicle' | 'barrier' | 'rubble' | 'container' | 'chasm';
+  centerWorldMeters: number;
+  halfWidthMeters: number;
+  heightMeters: number;
+  isLowBarrier: boolean;
+  isSolidBlock: boolean;
+}
+
+export interface SimulatedZombieMember extends SceneZombieUnit {
+  worldMetersX: number;
+  relDistMeters: number;
+  facingDir: 1 | -1;
+  laneDepthOffsetM: number; // negative = behind vehicles (farther), positive = foreground lane
+  obstacleAction: 'none' | 'detour-front' | 'detour-back' | 'climb' | 'stumble' | 'brink-hold';
+  isProceduralSwarm: boolean;
+  resolvedAction: CharacterAction;
+  resolvedReach: number;
+  resolvedStumble: boolean;
+  resolvedYOffsetMeters: number;
+  walkedMeters: number;
+}
+
+export interface HordeSimulationState {
+  sceneId: string;
+  sceneNumber: number;
+  mode: 'none' | 'isolated-encounter' | 'pursuit-horde';
+  protagonistWorldMeters: number;
+  pursuitDirection: 1;
+  hordeCentroidMeters: number;
+  closestZombieGapMeters: number;
+  hordeCount: number;
+  hordeSpeedMps: number;
+  obstacleBoxes: SceneWorldObstacleBox[];
+  members: SimulatedZombieMember[];
+}
+
+export type AnimationValidationRule =
+  | 'horde-behind-protagonist'
+  | 'horde-minimum-density'
+  | 'chase-direction-consistency'
+  | 'no-unmotivated-front-spawn'
+  | 'static-world-objects'
+  | 'forward-world-progression'
+  | 'camera-world-separation'
+  | 'obstacle-collision-plausibility';
+
+export interface AnimationValidationIssue {
+  id: string;
+  rule: AnimationValidationRule;
+  severity: 'warning' | 'info';
+  sceneId: string;
+  sceneNumber: number;
+  message: string;
+  autoCorrected?: boolean;
 }
 
 export type TimeMarkerPosition = 'upper-center' | 'center' | 'top-left' | 'bottom-left';
@@ -666,7 +730,15 @@ export interface StoryboardAuditIssue {
   severity: 'warning' | 'info';
   sceneId?: string;
   sceneNumber?: number;
-  category: 'repetition' | 'camera' | 'environment' | 'movement' | 'emotion' | 'time-markers' | 'characters';
+  category:
+    | 'repetition'
+    | 'camera'
+    | 'environment'
+    | 'movement'
+    | 'emotion'
+    | 'time-markers'
+    | 'characters'
+    | 'pursuit';
   message: string;
 }
 

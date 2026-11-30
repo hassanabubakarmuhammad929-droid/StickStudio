@@ -3,6 +3,19 @@ import {
   type SolvedCharacterPose,
 } from './locomotionRig';
 import {
+  buildSceneObstacleBoxes,
+  computeSceneTimelineAnchors,
+  computeSceneWalkSeconds,
+  evaluateSceneHordeAtTime,
+  getActionMetersPerSecond,
+  HARD_STOP_OBSTACLES,
+  resolveObstacleWorldMeters,
+  resolveSetPieceWorldMeters,
+  resolveVehicleWorldMeters,
+  SIREN_CUES,
+  STEP_OVER_OBSTACLES,
+} from './hordePursuitEngine';
+import {
   getBasePixelsPerMeter,
   metersToPx,
   resolveScaleReference,
@@ -29,7 +42,7 @@ import type {
   SceneCharacterAppearance,
   SceneEnvironmentSpec,
   SceneSetPiece,
-  SceneZombieUnit,
+  SimulatedZombieMember,
   SfxCueType,
   StoryboardScene,
   StoryCharacter,
@@ -42,6 +55,8 @@ import type {
   WorldScaleReference,
   WorldStateDatabase,
 } from '../types/studio';
+
+export { getActionMetersPerSecond };
 
 export interface RenderStoryFrameParams {
   ctx: CanvasRenderingContext2D;
@@ -65,6 +80,7 @@ export interface CameraFramingContext {
   encounterType?: EncounterType;
   otherCount?: number;
   emotionalState?: EmotionalState;
+  hasPursuingZombies?: boolean;
 }
 
 export interface CameraFraming {
@@ -101,27 +117,7 @@ const PARTICLE_POOL: Particle[] = Array.from({ length: 140 }, (_, i) => ({
   phase: i * 0.61,
 }));
 
-const HARD_STOP_OBSTACLES = new Set<ObstacleType>([
-  'broken-bridge',
-  'cliff',
-  'sinkhole',
-  'locked-door',
-  'damaged-elevator',
-  'collapsed-building',
-  'fire',
-  'river',
-]);
 
-const STEP_OVER_OBSTACLES = new Set<ObstacleType>([
-  'rubble',
-  'fallen-pole',
-  'traffic-light-barricade',
-  'broken-pipeline',
-  'blocked-road',
-  'fallen-branch',
-]);
-
-const SIREN_CUES = new Set<SfxCueType>(['distant-siren', 'warning-alarm', 'car-alarm']);
 
 const layerCache = new Map<string, HTMLCanvasElement>();
 const MAX_CACHE_ENTRIES = 32;
@@ -218,143 +214,14 @@ function findSceneAtTime(
   return { scene: scenes[lastIdx], index: lastIdx, localT: 1 };
 }
 
-/**
- * Returns real-world ground speed in METERS/SECOND.
- * Stationary observation/resting states strictly return 0 so there is zero sliding or skating.
- */
-export function getActionMetersPerSecond(action: CharacterAction): number {
-  switch (action) {
-    case 'fast-cycling':
-      return 8.2;
-    case 'cycling':
-      return 5.8;
-    case 'sprinting':
-    case 'escaping-danger':
-      return 5.4;
-    case 'running':
-      return 3.8;
-    case 'walking':
-    case 'carrying':
-      return 1.45;
-    case 'injured-walking':
-      return 0.85;
-    case 'exhausted-walking':
-      return 0.95;
-    case 'swimming':
-      return 1.1;
-    case 'crawling':
-      return 0.65;
-    case 'jumping':
-    case 'sliding':
-    case 'falling':
-      return 2.6;
-    case 'bike-crash':
-      return 1.4;
-    case 'climbing-barrier':
-      return 1.1;
-    case 'climbing-window':
-      return 0.7;
-    case 'climbing':
-    case 'climbing-ladders':
-    case 'pushing':
-    case 'pulling':
-      return 0.4;
-    case 'inspecting-bike':
-    case 'resting-knees':
-    case 'signaling':
-    case 'crouching':
-    case 'sitting':
-    case 'sleeping':
-    case 'hiding':
-    case 'looking-around':
-    case 'turning':
-    case 'opening-doors':
-    case 'collecting-supplies':
-    case 'fighting':
-    default:
-      return 0;
-  }
-}
-
-function computeSceneWalkSeconds(
-  scene: StoryboardScene,
-  upToLocalT: number
-): {
-  walkedSeconds: number;
-  totalWalkSeconds: number;
-  isHaltedAtObstacle: boolean;
-  isSirenPaused: boolean;
-  speedFactor: number;
-} {
-  const dur = Math.max(0.1, scene.endTime - scene.startTime);
-  const speed = getActionMetersPerSecond(scene.action);
-  if (speed <= 0.01) {
-    return {
-      walkedSeconds: 0,
-      totalWalkSeconds: 0,
-      isHaltedAtObstacle: false,
-      isSirenPaused: false,
-      speedFactor: 0,
-    };
-  }
-
-  const primaryObs = scene.obstacles[0] || 'none';
-  const hasHardStop = HARD_STOP_OBSTACLES.has(primaryObs);
-  const hasEncounterStop =
-    scene.encounterType === 'first-encounter' ||
-    scene.encounterType === 'helping' ||
-    scene.encounterType === 'dangerous';
-  const hasSirenPause = SIREN_CUES.has(scene.sfxCue) && dur >= 5;
-  const isCrashStop = scene.action === 'bike-crash';
-  const stopT = isCrashStop ? 0.38 : hasEncounterStop ? 0.36 : hasHardStop ? 0.62 : 1.0;
-  const rampFrac = Math.min(0.045, 0.35 / dur);
-
-  const evalVelocityFactor = (tRaw: number): number => {
-    const t = clamp(tRaw, 0, 1);
-    let f = 1.0;
-    if (hasHardStop || hasEncounterStop || isCrashStop) {
-      if (t >= stopT) return 0;
-      if (t > stopT - rampFrac) {
-        f = Math.min(f, clamp((stopT - t) / Math.max(1e-4, rampFrac), 0, 1));
-      }
-    }
-    if (hasSirenPause) {
-      const pStart = 0.22;
-      const pEnd = 0.38;
-      if (t >= pStart && t <= pEnd) return 0;
-      if (t > pStart - rampFrac && t < pStart) {
-        f = Math.min(f, clamp((pStart - t) / Math.max(1e-4, rampFrac), 0, 1));
-      } else if (t > pEnd && t < pEnd + rampFrac) {
-        f = Math.min(f, clamp((t - pEnd) / Math.max(1e-4, rampFrac), 0, 1));
-      }
-    }
-    return f;
-  };
-
-  const integrateTrap = (start: number, end: number, steps = 16): number => {
-    if (end <= start) return 0;
-    const h = (end - start) / steps;
-    let sum = 0.5 * (evalVelocityFactor(start) + evalVelocityFactor(end));
-    for (let i = 1; i < steps; i++) {
-      sum += evalVelocityFactor(start + i * h);
-    }
-    return sum * h;
-  };
-
-  const clampedT = clamp(upToLocalT, 0, 1);
-  const walkedFrac = integrateTrap(0, clampedT, 20);
-  const totalFrac = integrateTrap(0, 1.0, 24);
-  const speedFactor = evalVelocityFactor(clampedT);
-  const isHaltedAtObstacle = (hasHardStop || hasEncounterStop) && upToLocalT >= stopT - 0.002;
-  const isSirenPaused = hasSirenPause && upToLocalT >= 0.22 && upToLocalT <= 0.38 && !isHaltedAtObstacle;
-
-  return {
-    walkedSeconds: walkedFrac * dur,
-    totalWalkSeconds: totalFrac * dur,
-    isHaltedAtObstacle,
-    isSirenPaused,
-    speedFactor,
-  };
+function worldMetersToScreenX(
+  objectWorldMeters: number,
+  protagonistWorldMeters: number,
+  charX: number,
+  effectivePxPerMeter: number,
+  panOffsetPx: number
+): number {
+  return charX + (objectWorldMeters - protagonistWorldMeters) * effectivePxPerMeter - panOffsetPx;
 }
 
 /**
@@ -406,7 +273,7 @@ export function getCameraFraming(
       break;
     case 'rear-view':
       worldScale = 2.24; // 30.49% (target 25-35%)
-      charScreenXFrac = 0.46;
+      charScreenXFrac = sceneContext?.hasPursuingZombies ? 0.66 : 0.54;
       isRearView = true;
       break;
     case 'medium':
@@ -484,9 +351,23 @@ export function getCameraFraming(
       worldScale = clamp(Math.max(worldScale, 2.28), 2.25, 3.15);
     }
     charScreenXFrac = 0.36;
-  } else if (camera !== 'wide-establishing' && camera !== 'high-angle' && !isAnimatedCamera) {
-    // Guarantee non-wide shots never drop below 25% character height
-    worldScale = Math.max(worldScale, 1.92);
+  } else {
+    if (sceneContext?.hasPursuingZombies) {
+      // Shift protagonist right so the chasing horde fills the left road behind him cleanly
+      if (camera === 'rear-view') {
+        charScreenXFrac = 0.72;
+      } else if (camera === 'wide-establishing' || camera === 'high-angle') {
+        charScreenXFrac = 0.60;
+      } else if (camera === 'medium' || camera === 'static-tension' || camera === 'close-up') {
+        charScreenXFrac = 0.62;
+      } else if (!isAnimatedCamera) {
+        charScreenXFrac = 0.64;
+      }
+    }
+    if (camera !== 'wide-establishing' && camera !== 'high-angle' && !isAnimatedCamera) {
+      // Guarantee non-wide shots never drop below 25% character height
+      worldScale = Math.max(worldScale, 1.92);
+    }
   }
 
   // Adaptive ground line so tall 30-60% characters always have comfortable headroom
@@ -763,18 +644,15 @@ function drawLandmarkSilhouette(
   ctx.restore();
 }
 
-function drawSkyAndFarLayer(
+function drawSkyBackdrop(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   groundY: number,
   world: WorldBlueprint,
-  district: DistrictNode,
-  visualStyle: VisualStyleId,
-  scaleRef: WorldScaleReference
+  district: DistrictNode
 ) {
   const atm = world.atmosphere;
-  const pxPerMeter = getBasePixelsPerMeter(h);
 
   if (district.isInterior) {
     const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
@@ -835,6 +713,25 @@ function drawSkyAndFarLayer(
   ctx.arc(sunX, sunY, sunRadius * 0.72, 0, Math.PI * 2);
   ctx.fill();
   ctx.globalAlpha = 1;
+}
+
+function drawFarParallaxLayer(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  groundY: number,
+  scrollDistPx: number,
+  world: WorldBlueprint,
+  district: DistrictNode,
+  visualStyle: VisualStyleId,
+  scaleRef: WorldScaleReference
+) {
+  if (district.isInterior) return;
+  const atm = world.atmosphere;
+  const pxPerMeter = getBasePixelsPerMeter(h);
+  const farScroll = scrollDistPx * 0.12;
+  const districtSeed = hashString(`${world.id}:${district.id}`);
+  const farPerspective = 0.16;
 
   if (
     world.geography === 'mountain-valley' ||
@@ -842,23 +739,32 @@ function drawSkyAndFarLayer(
     world.geography === 'coastal-harbor' ||
     district.zoneType === 'overgrown-park'
   ) {
+    const mSpan = w * 1.4;
+    const baseTile = Math.floor((farScroll * 0.6) / mSpan);
     ctx.fillStyle = atm.buildingSilhouetteFar;
     ctx.globalAlpha = 0.45;
-    ctx.beginPath();
-    ctx.moveTo(0, groundY);
-    for (let x = 0; x <= w; x += w / 12) {
-      const peak = groundY - h * (0.12 + rng() * 0.18);
-      ctx.lineTo(x, peak);
+    for (let tile = baseTile - 1; tile <= baseTile + 1; tile++) {
+      const mRng = createSeededRng(districtSeed + Math.abs(tile) * 89 + 11);
+      const startX = tile * mSpan - farScroll * 0.6;
+      ctx.beginPath();
+      ctx.moveTo(startX, groundY);
+      const steps = 10;
+      for (let s = 0; s <= steps; s++) {
+        const px = startX + (s / steps) * mSpan;
+        const peak = groundY - h * (0.11 + mRng() * 0.17);
+        ctx.lineTo(px, peak);
+      }
+      ctx.lineTo(startX + mSpan, groundY);
+      ctx.closePath();
+      ctx.fill();
     }
-    ctx.lineTo(w, groundY);
-    ctx.closePath();
-    ctx.fill();
     ctx.globalAlpha = 1;
   }
 
-  const farPerspective = 0.16;
   const bCount = Math.round(14 + district.buildingDensity * 12);
-  const segW = w / bCount;
+  const span = w * 1.5;
+  const segW = span / bCount;
+  const baseTile = Math.floor(farScroll / span);
   const isParkOrForest =
     district.zoneType === 'overgrown-park' ||
     district.zoneType === 'dense-forest' ||
@@ -868,66 +774,71 @@ function drawSkyAndFarLayer(
     district.zoneType === 'remote-settlement' ||
     district.zoneType === 'petrol-station';
 
-  for (let i = 0; i < bCount; i++) {
-    const bx = i * segW - segW * 0.1;
-    const bw = segW * (0.76 + rng() * 0.45);
-    const floors = isLowResidential ? 2 + Math.floor(rng() * 3) : 6 + Math.floor(rng() * 11);
-    const realHeightM = isParkOrForest
-      ? scaleRef.largeTreeHeightMeters * (0.85 + rng() * 0.65)
-      : floors * scaleRef.floorHeightMeters;
-    const bh = metersToPx(realHeightM, pxPerMeter, farPerspective);
+  for (let tile = baseTile - 1; tile <= baseTile + 1; tile++) {
+    for (let i = 0; i < bCount; i++) {
+      const bx = tile * span + i * segW - farScroll;
+      if (bx + segW * 1.4 < -40 || bx > w + 40) continue;
 
-    ctx.save();
-    ctx.fillStyle = atm.buildingSilhouetteFar;
-    ctx.strokeStyle = atm.buildingSilhouetteFar;
+      const rng = createSeededRng(districtSeed + i * 31 + Math.abs(tile) * 211);
+      const bw = segW * (0.76 + rng() * 0.45);
+      const floors = isLowResidential ? 2 + Math.floor(rng() * 3) : 6 + Math.floor(rng() * 11);
+      const realHeightM = isParkOrForest
+        ? scaleRef.largeTreeHeightMeters * (0.85 + rng() * 0.65)
+        : floors * scaleRef.floorHeightMeters;
+      const bh = metersToPx(realHeightM, pxPerMeter, farPerspective);
 
-    if (isParkOrForest) {
-      ctx.fillRect(bx + bw * 0.42, groundY - bh, bw * 0.16, bh);
-      ctx.beginPath();
-      ctx.arc(bx + bw * 0.5, groundY - bh, bw * 0.54, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.save();
+      ctx.fillStyle = atm.buildingSilhouetteFar;
+      ctx.strokeStyle = atm.buildingSilhouetteFar;
+
+      if (isParkOrForest) {
+        ctx.fillRect(bx + bw * 0.42, groundY - bh, bw * 0.16, bh);
+        ctx.beginPath();
+        ctx.arc(bx + bw * 0.5, groundY - bh, bw * 0.54, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        continue;
+      }
+
+      const damageMode = rng();
+      if (damageMode > 0.64 && visualStyle !== 'classic-minimalist' && !isLowResidential) {
+        const coreH = bh * (0.48 + rng() * 0.2);
+        ctx.fillRect(bx, groundY - coreH, bw, coreH);
+        const cols = Math.max(3, Math.floor(bw / 10));
+        const rows = Math.max(3, Math.floor((bh - coreH) / 12));
+        ctx.lineWidth = Math.max(1.0, w / 950);
+        for (let c = 0; c <= cols; c++) {
+          const cx = bx + (c / cols) * bw;
+          ctx.beginPath();
+          ctx.moveTo(cx, groundY - coreH);
+          ctx.lineTo(cx, groundY - bh + rng() * 10);
+          ctx.stroke();
+        }
+        for (let r = 1; r <= rows; r++) {
+          const ry = groundY - coreH - (r / rows) * (bh - coreH);
+          ctx.beginPath();
+          ctx.moveTo(bx, ry);
+          ctx.lineTo(bx + bw, ry + (rng() - 0.5) * 3);
+          ctx.stroke();
+        }
+      } else if (damageMode > 0.34) {
+        ctx.beginPath();
+        ctx.moveTo(bx, groundY);
+        ctx.lineTo(bx, groundY - bh);
+        ctx.lineTo(bx + bw * 0.45, groundY - bh * (0.74 + rng() * 0.18));
+        ctx.lineTo(bx + bw, groundY - bh * (0.58 + rng() * 0.25));
+        ctx.lineTo(bx + bw, groundY);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.fillRect(bx, groundY - bh, bw, bh);
+      }
       ctx.restore();
-      continue;
     }
-
-    const damageMode = rng();
-    if (damageMode > 0.64 && visualStyle !== 'classic-minimalist' && !isLowResidential) {
-      const coreH = bh * (0.48 + rng() * 0.2);
-      ctx.fillRect(bx, groundY - coreH, bw, coreH);
-      const cols = Math.max(3, Math.floor(bw / 10));
-      const rows = Math.max(3, Math.floor((bh - coreH) / 12));
-      ctx.lineWidth = Math.max(1.0, w / 950);
-      for (let c = 0; c <= cols; c++) {
-        const cx = bx + (c / cols) * bw;
-        ctx.beginPath();
-        ctx.moveTo(cx, groundY - coreH);
-        ctx.lineTo(cx, groundY - bh + rng() * 10);
-        ctx.stroke();
-      }
-      for (let r = 1; r <= rows; r++) {
-        const ry = groundY - coreH - (r / rows) * (bh - coreH);
-        ctx.beginPath();
-        ctx.moveTo(bx, ry);
-        ctx.lineTo(bx + bw, ry + (rng() - 0.5) * 3);
-        ctx.stroke();
-      }
-    } else if (damageMode > 0.34) {
-      ctx.beginPath();
-      ctx.moveTo(bx, groundY);
-      ctx.lineTo(bx, groundY - bh);
-      ctx.lineTo(bx + bw * 0.45, groundY - bh * (0.74 + rng() * 0.18));
-      ctx.lineTo(bx + bw, groundY - bh * (0.58 + rng() * 0.25));
-      ctx.lineTo(bx + bw, groundY);
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      ctx.fillRect(bx, groundY - bh, bw, bh);
-    }
-    ctx.restore();
   }
 
   if (!isParkOrForest && visualStyle !== 'classic-minimalist') {
-    const towerX = w * 0.21;
+    const towerX = (((w * 0.21 - farScroll * 0.9) % span) + span) % span - span * 0.15;
     const towerH = metersToPx(32, pxPerMeter, farPerspective);
     ctx.save();
     ctx.strokeStyle = atm.buildingSilhouetteFar;
@@ -949,10 +860,12 @@ function drawSkyAndFarLayer(
   }
 
   if (district.landmarks[0]) {
+    const lmWrap = w * 1.45;
+    const lmX = (((w * 0.78 - farScroll) % lmWrap) + lmWrap) % lmWrap - w * 0.15;
     drawLandmarkSilhouette(
       ctx,
       district.landmarks[0],
-      w * 0.78,
+      lmX,
       groundY,
       pxPerMeter,
       atm.buildingSilhouetteFar,
@@ -1042,7 +955,12 @@ function drawLivingSkyAndWildlife(
   if (district.isInterior) return;
 
   if (events.includes('distant-smoke')) {
-    const sources = [w * 0.64, w * 0.88];
+    const spanSmoke = w * 1.35;
+    const smokeOff = (scrollDistPx * 0.1) % spanSmoke;
+    const sources = [
+      (((w * 0.64 - smokeOff) % spanSmoke) + spanSmoke) % spanSmoke - w * 0.1,
+      (((w * 0.96 - smokeOff) % spanSmoke) + spanSmoke) % spanSmoke - w * 0.1,
+    ];
     ctx.save();
     for (let s = 0; s < sources.length; s++) {
       const sx = sources[s];
@@ -1117,9 +1035,10 @@ function drawLivingSkyAndWildlife(
   }
 
   if (events.includes('distant-settlement-lights')) {
+    const lightShift = (scrollDistPx * 0.06) % (w * 0.3);
     ctx.save();
     for (let l = 0; l < 5; l++) {
-      const lx = w * (0.72 + l * 0.045);
+      const lx = w * (0.74 + l * 0.045) - lightShift * 0.15;
       const ly = groundY - h * (0.05 + (l % 2) * 0.03);
       const glow = ctx.createRadialGradient(lx, ly, 1, lx, ly, 24 * (h / 540));
       glow.addColorStop(0, 'rgba(253, 224, 71, 0.92)');
@@ -1190,8 +1109,8 @@ function drawMidgroundByZone(
     return;
   }
 
-  const sceneHash = hashString(`${world.id}:${district.id}:${scene.id}`);
-  const midScroll = scrollDistPx * 0.36;
+  const sceneHash = hashString(`${world.id}:${district.id}`);
+  const midScroll = scrollDistPx * 0.40;
   const blockCount = 9;
   const span = w * 1.6;
   const step = span / blockCount;
@@ -1677,233 +1596,209 @@ function drawNearLocationSetPiece(
 ) {
   if (district.isInterior) return;
 
-  const sceneHash = sceneEnv?.layoutSeed || hashString(`${world.id}:${district.id}:${scene.id}`);
-  const layoutVar = sceneEnv?.streetLayoutVariant ?? (scene.sceneNumber % 5);
-  const offset = (scrollDistPx * 0.72) % (w * 1.4);
-  const baseFrac = [0.1, 0.62, 0.18, 0.72, 0.35][layoutVar % 5];
-  const anchorX = w * baseFrac - offset * 0.25 + ((sceneHash % 70) - 35);
-
-  ctx.save();
-  ctx.translate(anchorX, groundY);
-
+  const districtHash = hashString(`${world.id}:${district.id}:near`);
+  const nearScroll = scrollDistPx * 0.84;
+  const step = metersToPx(13.5, pxPerMeter);
+  const baseTile = Math.floor(nearScroll / step);
+  const maxTiles = Math.ceil(w / Math.max(40, step)) + 1;
   const swaySign = events.includes('swaying-signs') ? Math.sin(time * 2.3) * 0.08 : 0;
+  const signTileIdx = Math.round((nearScroll + w * 0.45) / step);
 
-  if (district.zoneType === 'petrol-station') {
-    const canopyH = metersToPx(4.6, pxPerMeter);
-    const canopyW = metersToPx(7.5, pxPerMeter);
-    ctx.fillStyle = '#1E1B18';
-    ctx.strokeStyle = '#07080B';
-    ctx.lineWidth = 2;
-    ctx.fillRect(0, -canopyH, metersToPx(0.45, pxPerMeter), canopyH);
-    ctx.fillRect(canopyW * 0.85, -canopyH, metersToPx(0.45, pxPerMeter), canopyH);
-    ctx.fillStyle = '#332924';
-    ctx.fillRect(-metersToPx(0.6, pxPerMeter), -canopyH, canopyW, metersToPx(0.75, pxPerMeter));
-    ctx.strokeRect(-metersToPx(0.6, pxPerMeter), -canopyH, canopyW, metersToPx(0.75, pxPerMeter));
+  for (let tile = baseTile - 1; tile <= baseTile + maxTiles; tile++) {
+    const anchorX = tile * step - nearScroll;
+    if (anchorX + step * 1.1 < -80 || anchorX > w + 80) continue;
 
-    const pumpH = metersToPx(1.9, pxPerMeter);
-    const pumpW = metersToPx(0.85, pxPerMeter);
-    for (const px of [canopyW * 0.25, canopyW * 0.56]) {
-      ctx.fillStyle = '#7F1D1D';
-      ctx.fillRect(px, -pumpH, pumpW, pumpH);
-      ctx.strokeRect(px, -pumpH, pumpW, pumpH);
-      ctx.fillStyle = '#0F172A';
-      ctx.fillRect(px + pumpW * 0.16, -pumpH * 0.82, pumpW * 0.68, pumpH * 0.28);
+    const layoutVar = Math.abs(tile * 7 + (districtHash % 19)) % 5;
+    // Skip occasional slots on open highways/settlements so horizon stays visible
+    if (
+      (district.zoneType === 'collapsed-highway' ||
+        district.zoneType === 'massive-bridge' ||
+        district.zoneType === 'remote-settlement') &&
+      Math.abs(tile) % 2 === 1
+    ) {
+      continue;
     }
-  } else if (district.zoneType === 'shopping-mall' || sceneEnv?.buildingProfile === 'strip-plaza') {
-    const storeW = metersToPx(8.2 + (layoutVar % 3) * 1.1, pxPerMeter);
-    const storeH = metersToPx(5.0 + (layoutVar % 2) * 0.8, pxPerMeter);
-    const doorW = metersToPx(1.2, pxPerMeter);
-    const doorH = metersToPx(scaleRef.doorwayHeightMeters, pxPerMeter);
 
-    ctx.fillStyle = layoutVar % 2 === 0 ? '#1F2024' : '#262124';
-    ctx.strokeStyle = '#07080B';
-    ctx.lineWidth = 2;
-    ctx.fillRect(0, -storeH, storeW, storeH);
-    ctx.strokeRect(0, -storeH, storeW, storeH);
+    ctx.save();
+    ctx.translate(anchorX, groundY);
 
-    // Torn storefront awning + shattered glass mullions
-    ctx.fillStyle = layoutVar % 2 === 0 ? '#7C2D12' : '#1E3A5F';
-    ctx.fillRect(-0.2 * pxPerMeter, -metersToPx(3.0, pxPerMeter), storeW + 0.4 * pxPerMeter, metersToPx(0.45, pxPerMeter));
-    ctx.fillStyle = '#0F1216';
-    ctx.fillRect(doorW * 1.4, -metersToPx(2.6, pxPerMeter), storeW - doorW * 1.8, metersToPx(2.6, pxPerMeter));
-    ctx.fillStyle = '#090B0E';
-    ctx.fillRect(metersToPx(0.4, pxPerMeter), -doorH, doorW, doorH);
-    ctx.strokeStyle = '#64748B';
-    ctx.strokeRect(metersToPx(0.4, pxPerMeter), -doorH, doorW, doorH);
+    if (district.zoneType === 'petrol-station') {
+      const canopyH = metersToPx(4.6, pxPerMeter);
+      const canopyW = metersToPx(7.5, pxPerMeter);
+      ctx.fillStyle = '#1E1B18';
+      ctx.strokeStyle = '#07080B';
+      ctx.lineWidth = 2;
+      ctx.fillRect(0, -canopyH, metersToPx(0.45, pxPerMeter), canopyH);
+      ctx.fillRect(canopyW * 0.85, -canopyH, metersToPx(0.45, pxPerMeter), canopyH);
+      ctx.fillStyle = '#332924';
+      ctx.fillRect(-metersToPx(0.6, pxPerMeter), -canopyH, canopyW, metersToPx(0.75, pxPerMeter));
+      ctx.strokeRect(-metersToPx(0.6, pxPerMeter), -canopyH, canopyW, metersToPx(0.75, pxPerMeter));
 
-    // Abandoned tipped shopping cart outside storefront
-    const cartX = storeW + metersToPx(0.6, pxPerMeter);
-    ctx.strokeStyle = '#94A3B8';
-    ctx.lineWidth = 1.8;
-    ctx.strokeRect(cartX, -metersToPx(0.95, pxPerMeter), metersToPx(0.9, pxPerMeter), metersToPx(0.55, pxPerMeter));
-    ctx.beginPath();
-    ctx.moveTo(cartX + metersToPx(0.1, pxPerMeter), -metersToPx(0.4, pxPerMeter));
-    ctx.lineTo(cartX + metersToPx(0.1, pxPerMeter), 0);
-    ctx.moveTo(cartX + metersToPx(0.8, pxPerMeter), -metersToPx(0.4, pxPerMeter));
-    ctx.lineTo(cartX + metersToPx(0.8, pxPerMeter), 0);
-    ctx.stroke();
+      const pumpH = metersToPx(1.9, pxPerMeter);
+      const pumpW = metersToPx(0.85, pxPerMeter);
+      for (const px of [canopyW * 0.25, canopyW * 0.56]) {
+        ctx.fillStyle = '#7F1D1D';
+        ctx.fillRect(px, -pumpH, pumpW, pumpH);
+        ctx.strokeRect(px, -pumpH, pumpW, pumpH);
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(px + pumpW * 0.16, -pumpH * 0.82, pumpW * 0.68, pumpH * 0.28);
+      }
+    } else if (district.zoneType === 'shopping-mall' || sceneEnv?.buildingProfile === 'strip-plaza') {
+      const storeW = metersToPx(8.2 + (layoutVar % 3) * 1.1, pxPerMeter);
+      const storeH = metersToPx(5.0 + (layoutVar % 2) * 0.8, pxPerMeter);
+      const doorW = metersToPx(1.2, pxPerMeter);
+      const doorH = metersToPx(scaleRef.doorwayHeightMeters, pxPerMeter);
 
-    if (sceneEnv?.uniqueSignage) {
-      ctx.save();
-      ctx.translate(storeW * 0.42, -storeH + metersToPx(0.65, pxPerMeter));
-      ctx.rotate(swaySign);
-      ctx.font = `700 ${Math.round(metersToPx(0.52, pxPerMeter))}px "Bricolage Grotesque", sans-serif`;
-      ctx.fillStyle = '#D97706';
-      ctx.fillText(sceneEnv.uniqueSignage, 0, 0);
-      ctx.restore();
-    }
-  } else if (district.zoneType === 'abandoned-hospital' || sceneEnv?.buildingProfile === 'hospital-wing') {
-    const hospW = metersToPx(7.5, pxPerMeter);
-    const hospH = metersToPx(6.4, pxPerMeter);
-    const doorH = metersToPx(scaleRef.doorwayHeightMeters, pxPerMeter);
-    ctx.fillStyle = '#252930';
-    ctx.strokeStyle = '#07080B';
-    ctx.lineWidth = 2;
-    ctx.fillRect(0, -hospH, hospW, hospH);
-    ctx.strokeRect(0, -hospH, hospW, hospH);
+      ctx.fillStyle = layoutVar % 2 === 0 ? '#1F2024' : '#262124';
+      ctx.strokeStyle = '#07080B';
+      ctx.lineWidth = 2;
+      ctx.fillRect(0, -storeH, storeW, storeH);
+      ctx.strokeRect(0, -storeH, storeW, storeH);
 
-    // Emergency canopy
-    ctx.fillStyle = '#334155';
-    ctx.fillRect(-0.5 * pxPerMeter, -metersToPx(3.1, pxPerMeter), metersToPx(3.6, pxPerMeter), metersToPx(0.45, pxPerMeter));
-    ctx.fillStyle = '#0B0E13';
-    ctx.fillRect(metersToPx(0.8, pxPerMeter), -doorH, metersToPx(1.8, pxPerMeter), doorH);
+      ctx.fillStyle = layoutVar % 2 === 0 ? '#7C2D12' : '#1E3A5F';
+      ctx.fillRect(-0.2 * pxPerMeter, -metersToPx(3.0, pxPerMeter), storeW + 0.4 * pxPerMeter, metersToPx(0.45, pxPerMeter));
+      ctx.fillStyle = '#0F1216';
+      ctx.fillRect(doorW * 1.4, -metersToPx(2.6, pxPerMeter), storeW - doorW * 1.8, metersToPx(2.6, pxPerMeter));
+      ctx.fillStyle = '#090B0E';
+      ctx.fillRect(metersToPx(0.4, pxPerMeter), -doorH, doorW, doorH);
+      ctx.strokeStyle = '#64748B';
+      ctx.strokeRect(metersToPx(0.4, pxPerMeter), -doorH, doorW, doorH);
 
-    ctx.fillStyle = '#991B1B';
-    ctx.fillRect(metersToPx(1.5, pxPerMeter), -hospH * 0.65, metersToPx(0.9, pxPerMeter), metersToPx(0.28, pxPerMeter));
-    ctx.fillRect(metersToPx(1.81, pxPerMeter), -hospH * 0.7, metersToPx(0.28, pxPerMeter), metersToPx(0.9, pxPerMeter));
-
-    // Abandoned medical stretcher
-    const strX = hospW + metersToPx(0.8, pxPerMeter);
-    ctx.strokeStyle = '#64748B';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(strX, -metersToPx(0.85, pxPerMeter), metersToPx(2.0, pxPerMeter), metersToPx(0.22, pxPerMeter));
-    ctx.beginPath();
-    ctx.moveTo(strX + 4, -metersToPx(0.63, pxPerMeter));
-    ctx.lineTo(strX + 4, 0);
-    ctx.moveTo(strX + metersToPx(1.9, pxPerMeter), -metersToPx(0.63, pxPerMeter));
-    ctx.lineTo(strX + metersToPx(1.9, pxPerMeter), 0);
-    ctx.stroke();
-  } else if (district.zoneType === 'residential-district' || sceneEnv?.buildingProfile === 'suburban-gable') {
-    const houseW = metersToPx(5.8 + (layoutVar % 3) * 0.7, pxPerMeter);
-    const houseH = metersToPx(scaleRef.floorHeightMeters * (layoutVar % 2 === 0 ? 2 : 1.5), pxPerMeter);
-    const doorH = metersToPx(scaleRef.doorwayHeightMeters, pxPerMeter);
-    ctx.fillStyle = layoutVar % 2 === 0 ? '#24201E' : '#2A2521';
-    ctx.strokeStyle = '#07080B';
-    ctx.lineWidth = 2;
-    ctx.fillRect(0, -houseH, houseW, houseH);
-    ctx.strokeRect(0, -houseH, houseW, houseH);
-    ctx.fillStyle = '#090B0E';
-    ctx.fillRect(metersToPx(1.0, pxPerMeter), -doorH, metersToPx(1.0, pxPerMeter), doorH);
-
-    // Broken wooden picket fence beside house instead of repeating bike
-    ctx.strokeStyle = '#44403C';
-    ctx.lineWidth = 2;
-    for (let f = 0; f < 5; f++) {
-      const fx = houseW + metersToPx(0.4 + f * 0.45, pxPerMeter);
-      const fh = metersToPx(f === 2 ? 0.65 : 1.05, pxPerMeter);
+      const cartX = storeW + metersToPx(0.6, pxPerMeter);
+      ctx.strokeStyle = '#94A3B8';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(cartX, -metersToPx(0.95, pxPerMeter), metersToPx(0.9, pxPerMeter), metersToPx(0.55, pxPerMeter));
       ctx.beginPath();
-      ctx.moveTo(fx, 0);
-      ctx.lineTo(fx + (f === 3 ? 4 : 0), -fh);
+      ctx.moveTo(cartX + metersToPx(0.1, pxPerMeter), -metersToPx(0.4, pxPerMeter));
+      ctx.lineTo(cartX + metersToPx(0.1, pxPerMeter), 0);
+      ctx.moveTo(cartX + metersToPx(0.8, pxPerMeter), -metersToPx(0.4, pxPerMeter));
+      ctx.lineTo(cartX + metersToPx(0.8, pxPerMeter), 0);
       ctx.stroke();
-    }
-  } else if (district.zoneType === 'overgrown-park' || district.zoneType === 'dense-forest') {
-    const treeH = metersToPx(9.5 + (layoutVar % 3) * 1.4, pxPerMeter);
-    ctx.fillStyle = '#1C1713';
-    ctx.fillRect(0, -treeH, metersToPx(0.65, pxPerMeter), treeH);
-    ctx.fillStyle = layoutVar % 2 === 0 ? '#14331F' : '#1A2E1A';
-    ctx.beginPath();
-    ctx.arc(metersToPx(0.32, pxPerMeter), -treeH * 0.9, metersToPx(3.0, pxPerMeter), 0, Math.PI * 2);
-    ctx.fill();
 
-    if (layoutVar % 2 === 0) {
-      const benchX = metersToPx(1.8, pxPerMeter);
-      ctx.fillStyle = '#3F2E22';
-      ctx.fillRect(benchX, -metersToPx(0.46, pxPerMeter), metersToPx(1.8, pxPerMeter), metersToPx(0.12, pxPerMeter));
-      ctx.fillRect(benchX, -metersToPx(0.9, pxPerMeter), metersToPx(1.8, pxPerMeter), metersToPx(0.26, pxPerMeter));
-    }
-  } else if (district.zoneType === 'remote-settlement') {
-    const tw = metersToPx(2.4, pxPerMeter);
-    const th = metersToPx(9.5, pxPerMeter);
-    ctx.strokeStyle = '#1F1B18';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(tw * 0.2, -th);
-    ctx.moveTo(tw, 0);
-    ctx.lineTo(tw * 0.8, -th);
-    ctx.stroke();
-    ctx.fillStyle = '#29221D';
-    ctx.fillRect(-tw * 0.1, -th - metersToPx(1.8, pxPerMeter), tw * 1.2, metersToPx(1.8, pxPerMeter));
-  } else {
-    // Unique architectural ruin profile without repetitive STAY ALIVE / EVAC ZONE / CHECKPOINT wall graffiti
-    const fw = metersToPx(4.8 + (layoutVar % 3) * 0.9, pxPerMeter);
-    const fh = metersToPx(5.6 + (layoutVar % 3) * 1.1, pxPerMeter);
-    ctx.fillStyle = layoutVar % 2 === 0 ? '#231F1D' : '#1E2229';
-    ctx.strokeStyle = '#07080B';
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(0, -fh);
-    ctx.lineTo(fw * (0.55 + (layoutVar % 3) * 0.1), -fh * (0.9 + (layoutVar % 2) * 0.1));
-    ctx.lineTo(fw * 0.92, -fh * 0.68);
-    ctx.lineTo(fw, -fh * 0.38);
-    ctx.lineTo(fw, 0);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+      if (sceneEnv?.uniqueSignage && tile === signTileIdx && Math.abs(tile) % 2 === 0) {
+        ctx.save();
+        ctx.translate(storeW * 0.42, -storeH + metersToPx(0.65, pxPerMeter));
+        ctx.rotate(swaySign);
+        ctx.font = `700 ${Math.round(metersToPx(0.52, pxPerMeter))}px "Bricolage Grotesque", sans-serif`;
+        ctx.fillStyle = '#D97706';
+        ctx.fillText(sceneEnv.uniqueSignage, 0, 0);
+        ctx.restore();
+      }
+    } else if (district.zoneType === 'abandoned-hospital' || sceneEnv?.buildingProfile === 'hospital-wing') {
+      const hospW = metersToPx(7.5, pxPerMeter);
+      const hospH = metersToPx(6.4, pxPerMeter);
+      const doorH = metersToPx(scaleRef.doorwayHeightMeters, pxPerMeter);
+      ctx.fillStyle = '#252930';
+      ctx.strokeStyle = '#07080B';
+      ctx.lineWidth = 2;
+      ctx.fillRect(0, -hospH, hospW, hospH);
+      ctx.strokeRect(0, -hospH, hospW, hospH);
 
-    // Structural facade window openings (no repetitive text)
-    ctx.fillStyle = world.atmosphere.skyMid;
-    ctx.fillRect(fw * 0.14, -fh * 0.84, fw * 0.3, fh * 0.22);
-    ctx.fillRect(fw * 0.52, -fh * 0.78, fw * 0.22, fh * 0.18);
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(-0.5 * pxPerMeter, -metersToPx(3.1, pxPerMeter), metersToPx(3.6, pxPerMeter), metersToPx(0.45, pxPerMeter));
+      ctx.fillStyle = '#0B0E13';
+      ctx.fillRect(metersToPx(0.8, pxPerMeter), -doorH, metersToPx(1.8, pxPerMeter), doorH);
 
-    // Optional rare location-unique sign ONLY if explicitly assigned for this site
-    if (sceneEnv?.uniqueSignage) {
-      ctx.save();
-      ctx.font = `700 ${Math.round(metersToPx(0.42, pxPerMeter))}px "Bricolage Grotesque", sans-serif`;
-      ctx.fillStyle = '#B45309';
-      ctx.globalAlpha = 0.84;
-      ctx.fillText(sceneEnv.uniqueSignage, fw * 0.12, -fh * 0.34);
-      ctx.restore();
+      ctx.fillStyle = '#991B1B';
+      ctx.fillRect(metersToPx(1.5, pxPerMeter), -hospH * 0.65, metersToPx(0.9, pxPerMeter), metersToPx(0.28, pxPerMeter));
+      ctx.fillRect(metersToPx(1.81, pxPerMeter), -hospH * 0.7, metersToPx(0.28, pxPerMeter), metersToPx(0.9, pxPerMeter));
+
+      const strX = hospW + metersToPx(0.8, pxPerMeter);
+      ctx.strokeStyle = '#64748B';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(strX, -metersToPx(0.85, pxPerMeter), metersToPx(2.0, pxPerMeter), metersToPx(0.22, pxPerMeter));
+      ctx.beginPath();
+      ctx.moveTo(strX + 4, -metersToPx(0.63, pxPerMeter));
+      ctx.lineTo(strX + 4, 0);
+      ctx.moveTo(strX + metersToPx(1.9, pxPerMeter), -metersToPx(0.63, pxPerMeter));
+      ctx.lineTo(strX + metersToPx(1.9, pxPerMeter), 0);
+      ctx.stroke();
+    } else if (district.zoneType === 'residential-district' || sceneEnv?.buildingProfile === 'suburban-gable') {
+      const houseW = metersToPx(5.8 + (layoutVar % 3) * 0.7, pxPerMeter);
+      const houseH = metersToPx(scaleRef.floorHeightMeters * (layoutVar % 2 === 0 ? 2 : 1.5), pxPerMeter);
+      const doorH = metersToPx(scaleRef.doorwayHeightMeters, pxPerMeter);
+      ctx.fillStyle = layoutVar % 2 === 0 ? '#24201E' : '#2A2521';
+      ctx.strokeStyle = '#07080B';
+      ctx.lineWidth = 2;
+      ctx.fillRect(0, -houseH, houseW, houseH);
+      ctx.strokeRect(0, -houseH, houseW, houseH);
+      ctx.fillStyle = '#090B0E';
+      ctx.fillRect(metersToPx(1.0, pxPerMeter), -doorH, metersToPx(1.0, pxPerMeter), doorH);
+
+      ctx.strokeStyle = '#44403C';
+      ctx.lineWidth = 2;
+      for (let f = 0; f < 5; f++) {
+        const fx = houseW + metersToPx(0.4 + f * 0.45, pxPerMeter);
+        const fh = metersToPx(f === 2 ? 0.65 : 1.05, pxPerMeter);
+        ctx.beginPath();
+        ctx.moveTo(fx, 0);
+        ctx.lineTo(fx + (f === 3 ? 4 : 0), -fh);
+        ctx.stroke();
+      }
+    } else if (district.zoneType === 'overgrown-park' || district.zoneType === 'dense-forest') {
+      const treeH = metersToPx(9.5 + (layoutVar % 3) * 1.4, pxPerMeter);
+      ctx.fillStyle = '#1C1713';
+      ctx.fillRect(0, -treeH, metersToPx(0.65, pxPerMeter), treeH);
+      ctx.fillStyle = layoutVar % 2 === 0 ? '#14331F' : '#1A2E1A';
+      ctx.beginPath();
+      ctx.arc(metersToPx(0.32, pxPerMeter), -treeH * 0.9, metersToPx(3.0, pxPerMeter), 0, Math.PI * 2);
+      ctx.fill();
+
+      if (layoutVar % 2 === 0) {
+        const benchX = metersToPx(1.8, pxPerMeter);
+        ctx.fillStyle = '#3F2E22';
+        ctx.fillRect(benchX, -metersToPx(0.46, pxPerMeter), metersToPx(1.8, pxPerMeter), metersToPx(0.12, pxPerMeter));
+        ctx.fillRect(benchX, -metersToPx(0.9, pxPerMeter), metersToPx(1.8, pxPerMeter), metersToPx(0.26, pxPerMeter));
+      }
+    } else if (district.zoneType === 'remote-settlement') {
+      const tw = metersToPx(2.4, pxPerMeter);
+      const th = metersToPx(9.5, pxPerMeter);
+      ctx.strokeStyle = '#1F1B18';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(tw * 0.2, -th);
+      ctx.moveTo(tw, 0);
+      ctx.lineTo(tw * 0.8, -th);
+      ctx.stroke();
+      ctx.fillStyle = '#29221D';
+      ctx.fillRect(-tw * 0.1, -th - metersToPx(1.8, pxPerMeter), tw * 1.2, metersToPx(1.8, pxPerMeter));
+    } else {
+      const fw = metersToPx(4.8 + (layoutVar % 3) * 0.9, pxPerMeter);
+      const fh = metersToPx(5.6 + (layoutVar % 3) * 1.1, pxPerMeter);
+      ctx.fillStyle = layoutVar % 2 === 0 ? '#231F1D' : '#1E2229';
+      ctx.strokeStyle = '#07080B';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -fh);
+      ctx.lineTo(fw * (0.55 + (layoutVar % 3) * 0.1), -fh * (0.9 + (layoutVar % 2) * 0.1));
+      ctx.lineTo(fw * 0.92, -fh * 0.68);
+      ctx.lineTo(fw, -fh * 0.38);
+      ctx.lineTo(fw, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = world.atmosphere.skyMid;
+      ctx.fillRect(fw * 0.14, -fh * 0.84, fw * 0.3, fh * 0.22);
+      ctx.fillRect(fw * 0.52, -fh * 0.78, fw * 0.22, fh * 0.18);
+
+      if (sceneEnv?.uniqueSignage && tile === signTileIdx && Math.abs(tile) % 2 === 0) {
+        ctx.save();
+        ctx.font = `700 ${Math.round(metersToPx(0.42, pxPerMeter))}px "Bricolage Grotesque", sans-serif`;
+        ctx.fillStyle = '#B45309';
+        ctx.globalAlpha = 0.84;
+        ctx.fillText(sceneEnv.uniqueSignage, fw * 0.12, -fh * 0.34);
+        ctx.restore();
+      }
     }
+
+    ctx.restore();
   }
-
-  ctx.restore();
 }
 
-function resolveObstacleX(
-  scene: StoryboardScene,
-  primaryObstacle: ObstacleType,
-  charX: number,
-  effectivePxPerMeter: number,
-  walkedSeconds: number,
-  totalWalkSeconds: number,
-  width: number
-): number {
-  const speed = getActionMetersPerSecond(scene.action);
-  if (HARD_STOP_OBSTACLES.has(primaryObstacle)) {
-    const halfSpanM = primaryObstacle === 'broken-bridge' || primaryObstacle === 'sinkhole' ? 1.55 : 0.78;
-    const remainingWalkM = Math.max(0, (totalWalkSeconds - walkedSeconds) * speed);
-    return charX + (1.15 + halfSpanM + remainingWalkM) * effectivePxPerMeter;
-  }
-  if (primaryObstacle === 'campfire' && scene.encounterType === 'group-encounter') {
-    return charX + metersToPx(1.85, effectivePxPerMeter);
-  }
-  if (
-    scene.action === 'opening-doors' ||
-    scene.action === 'collecting-supplies' ||
-    scene.action === 'hiding' ||
-    speed <= 0.01
-  ) {
-    return charX + metersToPx(1.05, effectivePxPerMeter);
-  }
-  const midWalkInfo = computeSceneWalkSeconds(scene, 0.56);
-  const deltaM = (midWalkInfo.walkedSeconds - walkedSeconds) * speed;
-  const computed = charX + deltaM * effectivePxPerMeter;
-  return clamp(computed, -width * 0.4, width * 1.4);
-}
-
-function drawGroundAndObstacles(
+function drawGroundAndRoadSurface(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
@@ -1915,11 +1810,8 @@ function drawGroundAndObstacles(
   district: DistrictNode,
   scene: StoryboardScene,
   sceneEnv: SceneEnvironmentSpec | undefined,
-  sceneWorldObjects: WorldObjectRecord[],
   scaleRef: WorldScaleReference,
-  events: EnvironmentalEventType[],
-  obsX: number,
-  charX: number
+  events: EnvironmentalEventType[]
 ) {
   const atm = world.atmosphere;
   const pxPerMeter = effectivePxPerMeter;
@@ -1957,7 +1849,7 @@ function drawGroundAndObstacles(
     }
   }
 
-  // 2. Near-Plane Location Set Piece (drawn behind road surface & characters)
+  // 2. Near-Plane Location Set Piece (drawn behind road surface & characters at 0.84x parallax)
   drawNearLocationSetPiece(
     ctx,
     w,
@@ -2047,8 +1939,31 @@ function drawGroundAndObstacles(
       ctx.restore();
     }
   }
+}
 
-  // 4b. Unique Persistent World-State Vehicles for this Scene (never copied/reused across scenes)
+function drawWorldVehiclesAndObstacles(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  groundY: number,
+  effectivePxPerMeter: number,
+  time: number,
+  district: DistrictNode,
+  scene: StoryboardScene,
+  sceneWorldObjects: WorldObjectRecord[],
+  scaleRef: WorldScaleReference,
+  obsX: number,
+  charX: number,
+  protagonistWorldMeters: number,
+  sceneStartWorldMeters: number,
+  sceneTotalWalkMeters: number,
+  panOffsetPx: number,
+  skyHorizonColor: string
+) {
+  const pxPerMeter = effectivePxPerMeter;
+  const atm = { skyHorizon: skyHorizonColor };
+
+  // 4b. Unique Persistent World-State Vehicles anchored to FIXED world coordinates (never glued to charX)
   const primaryObstacle = scene.obstacles[0] || 'none';
   const vehicleObjs = sceneWorldObjects.filter((o) => o.category === 'vehicle');
   const skipSetPieceVehicles =
@@ -2057,10 +1972,25 @@ function drawGroundAndObstacles(
     scene.setPiece === 'maintenance-vehicle';
 
   if (!skipSetPieceVehicles && primaryObstacle !== 'abandoned-vehicle' && vehicleObjs.length > 0) {
-    for (const vObj of vehicleObjs) {
-      const vx = charX + vObj.worldMetersX * pxPerMeter;
-      drawUniqueWorldVehicle(ctx, vx, groundY + 4, pxPerMeter, scaleRef, vObj, time, 1.0);
-    }
+    vehicleObjs.forEach((vObj, vIdx) => {
+      const vWorldM = resolveVehicleWorldMeters(
+        scene,
+        sceneStartWorldMeters,
+        sceneTotalWalkMeters,
+        vObj,
+        vIdx
+      );
+      const vx = worldMetersToScreenX(
+        vWorldM,
+        protagonistWorldMeters,
+        charX,
+        pxPerMeter,
+        panOffsetPx
+      );
+      if (vx > -metersToPx(14, pxPerMeter) && vx < w + metersToPx(14, pxPerMeter)) {
+        drawUniqueWorldVehicle(ctx, vx, groundY + 4, pxPerMeter, scaleRef, vObj, time, 1.0);
+      }
+    });
   }
 
   // 5. Real-Scale Foreground/Roadway Obstacles & Broken Infrastructure
@@ -3261,7 +3191,12 @@ function drawSceneSetPiece(
   sceneEnv: SceneEnvironmentSpec | undefined,
   sceneWorldObjects: WorldObjectRecord[],
   charX: number,
-  scrollDistPx: number,
+  protagonistWorldMeters: number,
+  sceneStartWorldMeters: number,
+  sceneTotalWalkMeters: number,
+  obsWorldMeters: number,
+  obsX: number,
+  panOffsetPx: number,
   time: number,
   localT: number
 ) {
@@ -3269,10 +3204,18 @@ function drawSceneSetPiece(
   if (sp === 'none') return;
   const m = effectivePxPerMeter;
   const vObjs = sceneWorldObjects.filter((o) => o.category === 'vehicle');
+  const spWorldM = resolveSetPieceWorldMeters(
+    scene,
+    sp,
+    sceneStartWorldMeters,
+    sceneTotalWalkMeters,
+    obsWorldMeters
+  );
+  const spX = worldMetersToScreenX(spWorldM, protagonistWorldMeters, charX, m, panOffsetPx);
 
   ctx.save();
   if (sp === 'swinging-traffic-light') {
-    const poleX = w * 0.74;
+    const poleX = spX;
     const poleH = metersToPx(5.2, m);
     const swing = Math.sin(time * 2.4) * 0.14;
     ctx.strokeStyle = '#14171D';
@@ -3293,7 +3236,7 @@ function drawSceneSetPiece(
     ctx.fill();
     ctx.restore();
   } else if (sp === 'abandoned-bus-cars') {
-    const busX = charX + (2.6 - localT * 3.8) * m;
+    const busX = spX;
     const leadBus: WorldObjectRecord = vObjs[0] || {
       id: `sp-bus-${scene.id}`,
       category: 'vehicle',
@@ -3305,7 +3248,7 @@ function drawSceneSetPiece(
       damageNotes: '',
       districtId: scene.districtId,
       sceneNumber: scene.sceneNumber,
-      worldMetersX: 2.6,
+      worldMetersX: spWorldM - sceneStartWorldMeters,
       tiltRad: 0,
       submerged: false,
       burning: false,
@@ -3317,10 +3260,10 @@ function drawSceneSetPiece(
     };
     drawUniqueWorldVehicle(ctx, busX, groundY, m, scaleRef, leadBus, time, 1.0);
     if (vObjs[1]) {
-      drawUniqueWorldVehicle(ctx, busX - 8.2 * m, groundY + 2, m, scaleRef, vObjs[1], time, 0.96);
+      drawUniqueWorldVehicle(ctx, busX - 9.2 * m, groundY + 2, m, scaleRef, vObjs[1], time, 0.96);
     }
   } else if (sp === 'swinging-road-sign') {
-    const sx = w * 0.68;
+    const sx = spX;
     const sh = 3.8 * m;
     ctx.strokeStyle = '#1E293B';
     ctx.lineWidth = Math.max(2.5, 0.09 * m);
@@ -3340,7 +3283,7 @@ function drawSceneSetPiece(
     }
     ctx.restore();
   } else if (sp === 'delivery-truck-overturned-car') {
-    const truckX = charX + 3.4 * m;
+    const truckX = spX;
     const truckObj: WorldObjectRecord = vObjs[0] || {
       id: `sp-truck-${scene.id}`,
       category: 'vehicle',
@@ -3352,7 +3295,7 @@ function drawSceneSetPiece(
       damageNotes: '',
       districtId: scene.districtId,
       sceneNumber: scene.sceneNumber,
-      worldMetersX: 3.4,
+      worldMetersX: spWorldM - sceneStartWorldMeters,
       tiltRad: 0,
       submerged: false,
       burning: false,
@@ -3364,10 +3307,10 @@ function drawSceneSetPiece(
     };
     drawUniqueWorldVehicle(ctx, truckX, groundY, m, scaleRef, truckObj, time, 1.0);
     if (vObjs[1]) {
-      drawUniqueWorldVehicle(ctx, charX - 3.4 * m, groundY - 0.15 * m, m, scaleRef, vObjs[1], time, 0.95);
+      drawUniqueWorldVehicle(ctx, truckX - 6.8 * m, groundY - 0.12 * m, m, scaleRef, vObjs[1], time, 0.95);
     }
   } else if (sp === 'supermarket-entrance') {
-    const sx = w * 0.18;
+    const sx = spX - 1.8 * m;
     ctx.fillStyle = '#1B1D23';
     ctx.fillRect(sx, groundY - 4.8 * m, 7.2 * m, 4.8 * m);
     ctx.fillStyle = '#050608';
@@ -3378,7 +3321,7 @@ function drawSceneSetPiece(
       ctx.fillText(sceneEnv.uniqueSignage, sx + 2.2 * m, groundY - 3.8 * m);
     }
   } else if (sp === 'metal-debris-crash') {
-    const dx = charX + (scene.action === 'bike-crash' && localT < 0.36 ? (0.36 - localT) * 3.8 * m : 0.65 * m);
+    const dx = spX + 0.55 * m;
     ctx.fillStyle = '#475569';
     ctx.strokeStyle = '#0F172A';
     ctx.lineWidth = 2;
@@ -3392,33 +3335,37 @@ function drawSceneSetPiece(
     ctx.stroke();
   } else if (sp === 'residential-alley-containers' || sp === 'low-metal-barrier') {
     ctx.fillStyle = '#0F1216';
-    ctx.fillRect(0, 0, w * 0.16, groundY);
-    ctx.fillRect(w * 0.84, 0, w * 0.16, groundY);
+    ctx.fillRect(spX - 8.5 * m, 0, 2.4 * m, groundY);
+    ctx.fillRect(spX + 6.5 * m, 0, 2.4 * m, groundY);
     ctx.fillStyle = '#1E3A2F';
-    ctx.fillRect(charX - 3.5 * m, groundY - 1.35 * m, 2.0 * m, 1.35 * m);
+    ctx.fillRect(spX - 3.2 * m, groundY - 1.35 * m, 2.0 * m, 1.35 * m);
     ctx.strokeStyle = '#07080B';
-    ctx.strokeRect(charX - 3.5 * m, groundY - 1.35 * m, 2.0 * m, 1.35 * m);
+    ctx.strokeRect(spX - 3.2 * m, groundY - 1.35 * m, 2.0 * m, 1.35 * m);
     if (sp === 'low-metal-barrier') {
-      const bx = charX + 1.15 * m;
+      const bx = spX;
       ctx.strokeStyle = '#94A3B8';
       ctx.lineWidth = Math.max(2.5, 0.08 * m);
       ctx.strokeRect(bx - 0.8 * m, groundY - 0.9 * m, 1.6 * m, 0.9 * m);
     }
   } else if (sp === 'collapsed-highway-water' || sp === 'highway-ramp') {
-    const edgeX = charX + 1.5 * m;
-    ctx.fillStyle = '#0F293A';
-    ctx.fillRect(edgeX, groundY + 4, w - edgeX, h - groundY);
-    ctx.fillStyle = 'rgba(186,230,253,0.35)';
-    for (let s = 0; s < 6; s++) {
-      ctx.fillRect(edgeX + ((time * 45 + s * 40) % Math.max(60, w - edgeX)), groundY + 12 + s * 8, 0.9 * m, 2);
+    const edgeX = sp === 'collapsed-highway-water' ? obsX - 1.4 * m : spX + 1.5 * m;
+    const clampedEdgeX = Math.max(0, edgeX);
+    if (clampedEdgeX < w) {
+      ctx.fillStyle = '#0F293A';
+      ctx.fillRect(clampedEdgeX, groundY + 4, w - clampedEdgeX, h - groundY);
+      ctx.fillStyle = 'rgba(186,230,253,0.35)';
+      const spanW = Math.max(60, w - clampedEdgeX);
+      for (let s = 0; s < 6; s++) {
+        ctx.fillRect(clampedEdgeX + ((time * 45 + s * 40) % spanW), groundY + 12 + s * 8, 0.9 * m, 2);
+      }
     }
     if (sp === 'highway-ramp') {
       ctx.fillStyle = '#2B2623';
       ctx.beginPath();
-      ctx.moveTo(charX - 2.0 * m, groundY);
-      ctx.lineTo(w, groundY + 1.9 * m);
-      ctx.lineTo(w, h);
-      ctx.lineTo(charX - 2.0 * m, h);
+      ctx.moveTo(spX - 2.0 * m, groundY);
+      ctx.lineTo(spX + 12.0 * m, groundY + 1.9 * m);
+      ctx.lineTo(spX + 12.0 * m, h);
+      ctx.lineTo(spX - 2.0 * m, h);
       ctx.closePath();
       ctx.fill();
     }
@@ -3429,7 +3376,7 @@ function drawSceneSetPiece(
     ctx.fillRect(0, groundY - 3.8 * m, w, 0.35 * m);
     const flickerOn = Math.sin(time * 23) + Math.cos(time * 13) > -0.35;
     if (flickerOn) {
-      const lx = w * 0.56;
+      const lx = spX;
       const g = ctx.createRadialGradient(lx, groundY - 3.5 * m, 4, lx, groundY - 1.2 * m, 3.8 * m);
       g.addColorStop(0, 'rgba(253, 224, 71, 0.28)');
       g.addColorStop(1, 'transparent');
@@ -3442,17 +3389,17 @@ function drawSceneSetPiece(
     ctx.lineWidth = 1.4;
     for (let d = 0; d < 5; d++) {
       const dy = ((time * 2.2 + d * 0.37) % 1) * (3.5 * m);
-      const dx = w * (0.2 + d * 0.16);
+      const dx = spX + (d - 2) * 2.2 * m;
       ctx.beginPath();
       ctx.moveTo(dx, groundY - 3.5 * m + dy);
       ctx.lineTo(dx, groundY - 3.35 * m + dy);
       ctx.stroke();
     }
     if (sp === 'maintenance-vehicle' && vObjs[0]) {
-      drawUniqueWorldVehicle(ctx, charX + 1.8 * m, groundY, m, scaleRef, vObjs[0], time, 1.0);
+      drawUniqueWorldVehicle(ctx, spX, groundY, m, scaleRef, vObjs[0], time, 1.0);
     }
   } else if (sp === 'office-entrance-door') {
-    const dx = charX - 1.4 * m;
+    const dx = spX;
     ctx.fillStyle = '#161920';
     ctx.fillRect(dx - 0.9 * m, groundY - 2.6 * m, 1.8 * m, 2.6 * m);
     ctx.fillStyle = 'rgba(148, 163, 184, 0.22)';
@@ -3461,7 +3408,7 @@ function drawSceneSetPiece(
     ctx.lineWidth = 2;
     ctx.strokeRect(dx - 0.55 * m, groundY - 2.15 * m, 1.1 * m, 0.9 * m);
   } else if (sp === 'office-corridor-dust' || sp === 'office-staircase') {
-    const beamX = w * 0.62;
+    const beamX = spX + 1.5 * m;
     const beam = ctx.createLinearGradient(beamX, 0, beamX - 2.5 * m, groundY);
     beam.addColorStop(0, 'rgba(226, 232, 240, 0.18)');
     beam.addColorStop(1, 'rgba(226, 232, 240, 0.02)');
@@ -3480,14 +3427,14 @@ function drawSceneSetPiece(
       ctx.fillRect(px, py, 2.2, 2.2);
     }
     if (sp === 'office-staircase') {
-      const sx = charX + 1.8 * m;
+      const sx = spX;
       ctx.fillStyle = '#101319';
       for (let st = 0; st < 9; st++) {
         ctx.fillRect(sx + st * 0.42 * m, groundY - (st + 1) * 0.36 * m, 0.48 * m, (st + 1) * 0.36 * m);
       }
     }
   } else if (sp === 'broken-window-platform') {
-    const wx = charX + 1.1 * m;
+    const wx = spX;
     ctx.fillStyle = '#1B1F27';
     ctx.fillRect(wx - 0.5 * m, groundY - 3.6 * m, 1.0 * m, 2.1 * m);
     ctx.fillStyle = '#0F172A';
@@ -3495,14 +3442,14 @@ function drawSceneSetPiece(
     ctx.fillStyle = '#2B303A';
     ctx.fillRect(wx + 0.6 * m, groundY - 0.75 * m, 3.6 * m, 0.75 * m);
   } else if (sp === 'industrial-containers' || sp === 'creaking-factory-sign') {
-    const cx = w * 0.68 - (scrollDistPx % (w * 0.8)) * 0.2;
+    const cx = spX;
     ctx.fillStyle = '#3B1D1D';
     ctx.fillRect(cx, groundY - 2.6 * m, 5.4 * m, 2.6 * m);
     ctx.fillStyle = '#1E3A5F';
     ctx.fillRect(cx + 0.4 * m, groundY - 5.2 * m, 4.8 * m, 2.6 * m);
     if (sp === 'creaking-factory-sign' && sceneEnv?.uniqueSignage) {
       ctx.save();
-      ctx.translate(w * 0.3, groundY - 4.1 * m);
+      ctx.translate(spX - 3.6 * m, groundY - 4.1 * m);
       ctx.rotate(Math.sin(time * 2.1) * 0.12);
       ctx.fillStyle = '#475569';
       ctx.fillRect(-0.9 * m, 0, 1.8 * m, 0.55 * m);
@@ -3512,19 +3459,19 @@ function drawSceneSetPiece(
       ctx.restore();
     }
   } else if (sp === 'hilltop-overlook') {
-    // Rising foreground hill slope dropping down to forest valley below
+    // Rising hilltop overlook anchored smoothly in world space dropping toward valley road behind/below
+    const crestX = clamp(spX, w * 0.28, w * 0.72);
     ctx.fillStyle = '#111A14';
     ctx.beginPath();
     ctx.moveTo(0, groundY + 1.5 * m);
-    ctx.lineTo(w * 0.48, groundY);
+    ctx.lineTo(crestX, groundY);
     ctx.lineTo(w, groundY + 0.5 * m);
     ctx.lineTo(w, h);
     ctx.lineTo(0, h);
     ctx.closePath();
     ctx.fill();
   } else if (sp === 'downhill-checkpoint' || sp === 'concrete-hiding-structure') {
-    const bx = charX + 0.9 * m;
-    // Security booth + concrete barrier structure
+    const bx = spX;
     ctx.fillStyle = '#252932';
     ctx.fillRect(bx + 1.4 * m, groundY - 2.6 * m, 2.4 * m, 2.6 * m);
     ctx.fillStyle = '#0F172A';
@@ -3533,11 +3480,11 @@ function drawSceneSetPiece(
       ctx.fillStyle = '#333842';
       ctx.strokeStyle = '#07080B';
       ctx.lineWidth = 2;
-      ctx.fillRect(charX - 0.1 * m, groundY - 1.35 * m, 1.2 * m, 1.35 * m);
-      ctx.strokeRect(charX - 0.1 * m, groundY - 1.35 * m, 1.2 * m, 1.35 * m);
+      ctx.fillRect(bx - 0.1 * m, groundY - 1.35 * m, 1.2 * m, 1.35 * m);
+      ctx.strokeRect(bx - 0.1 * m, groundY - 1.35 * m, 1.2 * m, 1.35 * m);
     }
   } else if (sp === 'settlement-watchtower-gate') {
-    const gateX = w * 0.78;
+    const gateX = spX;
     const flickerFactor = scene.sceneNumber >= 62 && Math.sin(time * 19) > 0.35 ? 0.35 : 1.0;
 
     // Perimeter fence & settlement interior buildings
@@ -3614,7 +3561,8 @@ function drawSceneSetPiece(
 
 function drawZombieUnit(
   ctx: CanvasRenderingContext2D,
-  zombie: SceneZombieUnit,
+  w: number,
+  zombie: SimulatedZombieMember,
   charX: number,
   groundY: number,
   effectivePxPerMeter: number,
@@ -3624,87 +3572,35 @@ function drawZombieUnit(
   isInterior: boolean,
   flashlightBoost: number,
   visualStyle: VisualStyleId,
-  protagonistScrollMeters: number
+  protagonistWorldMeters: number,
+  panOffsetPx: number
 ) {
+  const zx = worldMetersToScreenX(
+    zombie.worldMetersX,
+    protagonistWorldMeters,
+    charX,
+    effectivePxPerMeter,
+    panOffsetPx
+  );
+  if (zx < -3 * effectivePxPerMeter || zx > w + 3 * effectivePxPerMeter) {
+    return;
+  }
+
   const depthScale = zombie.depthLayer === 'far' ? 0.58 : zombie.depthLayer === 'mid' ? 0.8 : 1.0;
   const zPxPerM = effectivePxPerMeter * depthScale;
   const seed = hashString(zombie.id);
   const phaseOffset = (seed % 100) * 0.07;
   const asym = ((seed % 7) - 3) * 0.22;
-
-  // Continuous natural chase progression without oscillating backward mid-scene
-  let distM = zombie.distanceMeters;
-  let action: CharacterAction = 'walking';
-  let stumble = false;
-  let reach = 0.62;
-  let yOffPx = zombie.yOffsetMeters ? metersToPx(zombie.yOffsetMeters, effectivePxPerMeter) : 0;
-
-  const spScale = zombie.speedScale ?? 1.0;
-  const surgeCurve = easeInOut(clamp(localT, 0, 1));
-  if (zombie.behavior === 'motionless') {
-    action = 'looking-around';
-    reach = 0.1;
-  } else if (zombie.behavior === 'emerging') {
-    const em = easeInOut(clamp(localT * 1.35, 0, 1));
-    distM = lerp(zombie.distanceMeters - 1.4, zombie.distanceMeters, em);
-    action = localT > 0.2 ? 'walking' : 'looking-around';
-  } else if (zombie.behavior === 'running' || zombie.behavior === 'swarming') {
-    // Relentless surging pursuit from behind with natural micro-surge cadence per runner
-    const dirToTarget = zombie.distanceMeters <= 0 ? 1 : -1;
-    const catchupMeters = lerp(-0.55, 0.85, surgeCurve) * spScale;
-    const strideSurge = Math.sin(time * 3.1 + phaseOffset) * 0.14;
-    distM += (catchupMeters + strideSurge) * dirToTarget;
-    action = 'running';
-    reach = 0.88;
-  } else if (zombie.behavior === 'limping') {
-    const dirToTarget = zombie.distanceMeters <= 0 ? 1 : -1;
-    distM += lerp(-0.3, 0.4, surgeCurve) * dirToTarget;
-    action = 'injured-walking';
-    reach = 0.64;
-  } else if (zombie.behavior === 'stumbling') {
-    const dirToTarget = zombie.distanceMeters <= 0 ? 1 : -1;
-    stumble = (localT > 0.32 && localT < 0.68) || (seed % 3 === 0 && Math.sin(time * 2.2 + phaseOffset) > 0.72);
-    distM += lerp(-0.4, stumble ? 0.1 : 0.7, surgeCurve) * dirToTarget;
-    action = stumble ? 'exhausted-walking' : 'running';
-    reach = 0.76;
-  } else if (zombie.behavior === 'reaching') {
-    const dirToTarget = zombie.distanceMeters <= 0 ? 1 : -1;
-    distM += lerp(-0.35, 0.55, surgeCurve) * dirToTarget;
-    action = 'running';
-    reach = 1.0;
-  } else if (zombie.behavior === 'climbing-barrier') {
-    action = 'climbing-barrier';
-    yOffPx -= Math.sin(clamp(localT, 0, 1) * Math.PI) * 0.75 * zPxPerM;
-  } else if (zombie.behavior === 'staircase-descent') {
-    const desc = easeInOut(clamp(localT, 0, 1));
-    distM = lerp(zombie.distanceMeters + 1.8, zombie.distanceMeters - 0.4, desc);
-    yOffPx = -metersToPx(lerp(2.4, 0.35, desc), effectivePxPerMeter);
-    action = 'walking';
-  } else if (zombie.behavior === 'behind-door-glass') {
-    action = 'looking-around';
-    yOffPx = -metersToPx(0.1, effectivePxPerMeter);
-    reach = 0.9;
-  } else if (zombie.behavior === 'searching') {
-    distM += Math.sin(time * 1.4 + phaseOffset) * 0.95;
-    action = 'walking';
-    reach = 0.65;
-  }
-
-  const zx = charX + distM * effectivePxPerMeter;
-  const facingDir: 1 | -1 = zombie.distanceMeters <= 0 ? 1 : -1;
-  // Ground-locked foot travel anchored to protagonist world travel + zombie pursuit velocity
-  const selfSpeed =
-    action === 'running' ? 3.35 * spScale : action === 'injured-walking' ? 1.15 * spScale : 1.55 * spScale;
-  const walkedMeters = Math.abs(
-    protagonistScrollMeters * 0.42 + time * selfSpeed + phaseOffset * 2.1
-  );
+  const yOffPx =
+    metersToPx(zombie.resolvedYOffsetMeters, effectivePxPerMeter) +
+    zombie.laneDepthOffsetM * 0.22 * effectivePxPerMeter;
 
   const zBible: CharacterBible = {
     name: zombie.id,
     role: 'Zombie',
     strokeWidth: 4.8,
     heightScale: zombie.heightScale ?? (0.9 + ((seed % 20) - 10) * 0.01),
-    bodyColor: zombie.depthLayer === 'far' ? '#14171D' : '#050608',
+    bodyColor: zombie.depthLayer === 'far' ? '#14171D' : zombie.depthLayer === 'mid' ? '#0B0D12' : '#050608',
     outlineRimColor: '#7F1D1D',
     clothingStyle: 'tattered-coat',
     accessories: [],
@@ -3721,7 +3617,7 @@ function drawZombieUnit(
     scaleRef,
     time + phaseOffset,
     zBible,
-    action,
+    zombie.resolvedAction,
     'fear',
     [],
     'none',
@@ -3733,20 +3629,24 @@ function drawZombieUnit(
       camera: 'side-tracking',
       primaryObstacle: 'none',
       sfxCue: 'none',
-      isHaltedAtObstacle: zombie.behavior === 'motionless' || zombie.behavior === 'behind-door-glass',
+      isHaltedAtObstacle:
+        zombie.behavior === 'motionless' ||
+        zombie.behavior === 'behind-door-glass' ||
+        zombie.obstacleAction === 'brink-hold',
       isSirenPaused: false,
       stepOverLiftMeters: 0,
       hasWind: true,
       localT,
-      walkedMeters,
-      motionBlend: zombie.behavior === 'motionless' || zombie.behavior === 'behind-door-glass' ? 0 : 1,
-      facingDir,
+      walkedMeters: zombie.walkedMeters,
+      motionBlend:
+        zombie.behavior === 'motionless' || zombie.behavior === 'behind-door-glass' ? 0 : 1,
+      facingDir: zombie.facingDir,
       jacketColor: zombie.clothingTint,
       headwear: seed % 5 === 0 ? 'hood' : seed % 4 === 0 ? 'cap' : 'none',
       strokeWidthScale: 0.96,
       isZombie: true,
-      zombieReach: reach,
-      zombieStumble: stumble,
+      zombieReach: zombie.resolvedReach,
+      zombieStumble: zombie.resolvedStumble,
       zombieJawOpen: zombie.jawOpen ?? zombie.behavior !== 'motionless',
       zombieGaitAsymmetry: asym,
     }
@@ -3756,6 +3656,7 @@ function drawZombieUnit(
 function drawMassiveHilltopSwarm(
   ctx: CanvasRenderingContext2D,
   w: number,
+  charX: number,
   groundY: number,
   m: number,
   time: number,
@@ -3763,12 +3664,16 @@ function drawMassiveHilltopSwarm(
 ) {
   ctx.save();
   const count = Math.max(24, Math.min(80, swarmCount));
+  const leftEdge = w * 0.02;
+  const rightEdge = Math.max(w * 0.34, charX - 0.75 * m);
+  const swarmSpan = Math.max(120, rightEdge - leftEdge);
+
   for (let i = 0; i < count; i++) {
     const lane = i % 4;
-    const xBase = ((i * 83) % Math.max(120, Math.round(w * 0.72))) + w * 0.24;
+    const xBase = leftEdge + ((i * 83) % Math.round(swarmSpan));
     const xDrift = Math.sin(time * (1.2 + (i % 5) * 0.2) + i) * 9;
     const sx = xBase + xDrift;
-    const sy = groundY + (0.2 + lane * 0.55) * m;
+    const sy = groundY + (0.25 + lane * 0.52) * m;
     const zm = m * (0.28 + lane * 0.11);
     const phase = time * (5.2 + (i % 4) * 0.9) + i * 1.7;
     const stepL = Math.sin(phase) * 0.2 * zm;
@@ -3785,39 +3690,36 @@ function drawMassiveHilltopSwarm(
 
     const hipY = sy - 0.82 * zm;
     const neckY = sy - 1.38 * zm;
-    const headX = sx - lean * 1.25;
+    const headX = sx + lean * 1.25;
     const headY = sy - 1.54 * zm;
 
-    // Articulated head, forward-lunging spine, bent knees, and asymmetrical reaching arms
+    // Articulated head, forward-lunging (+right) spine, bent knees, and asymmetrical reaching arms
     ctx.beginPath();
     ctx.arc(headX, headY, 0.14 * zm, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.beginPath();
     ctx.moveTo(sx, hipY);
-    ctx.lineTo(sx - lean, neckY);
-    // Left leg with bent knee
+    ctx.lineTo(sx + lean, neckY);
     ctx.moveTo(sx, hipY);
-    ctx.lineTo(sx + stepL * 0.55 - 0.06 * zm, sy - 0.42 * zm - kneeL);
+    ctx.lineTo(sx + stepL * 0.55 + 0.06 * zm, sy - 0.42 * zm - kneeL);
     ctx.lineTo(sx + stepL, sy);
-    // Right leg with bent knee
     ctx.moveTo(sx, hipY);
-    ctx.lineTo(sx + stepR * 0.55 - 0.06 * zm, sy - 0.42 * zm - kneeR);
+    ctx.lineTo(sx + stepR * 0.55 + 0.06 * zm, sy - 0.42 * zm - kneeR);
     ctx.lineTo(sx + stepR, sy);
-    // Asymmetrical reaching arms with elbow flexion
     const reachWave = Math.sin(phase * 0.8 + i) * 0.08 * zm;
-    ctx.moveTo(sx - lean, neckY + 0.05 * zm);
-    ctx.lineTo(sx - lean - 0.16 * zm, neckY + 0.14 * zm + reachWave);
-    ctx.lineTo(sx - lean - 0.34 * zm, neckY + 0.06 * zm + reachWave);
-    ctx.moveTo(sx - lean, neckY + 0.05 * zm);
-    ctx.lineTo(sx - lean - 0.12 * zm, neckY + 0.2 * zm - reachWave);
-    ctx.lineTo(sx - lean - 0.28 * zm, neckY + 0.18 * zm - reachWave);
+    ctx.moveTo(sx + lean, neckY + 0.05 * zm);
+    ctx.lineTo(sx + lean + 0.16 * zm, neckY + 0.14 * zm + reachWave);
+    ctx.lineTo(sx + lean + 0.34 * zm, neckY + 0.06 * zm + reachWave);
+    ctx.moveTo(sx + lean, neckY + 0.05 * zm);
+    ctx.lineTo(sx + lean + 0.12 * zm, neckY + 0.2 * zm - reachWave);
+    ctx.lineTo(sx + lean + 0.28 * zm, neckY + 0.18 * zm - reachWave);
     ctx.stroke();
 
-    // Red mouth punctuating crowd
+    // Red mouth punctuating crowd facing right toward protagonist
     ctx.fillStyle = '#EF4444';
     ctx.beginPath();
-    ctx.arc(headX - 0.06 * zm, headY + 0.04 * zm, Math.max(1.5, 0.055 * zm), 0, Math.PI * 2);
+    ctx.arc(headX + 0.06 * zm, headY + 0.04 * zm, Math.max(1.5, 0.055 * zm), 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -3898,7 +3800,7 @@ function drawUniqueForegroundDebris(
   const fScale = (height / 540) * Math.min(1.1, camScale * 0.55);
   const seed = sceneEnv?.layoutSeed || 17;
   const fgStep = 460 + (seed % 180);
-  const fgOff = ((scrollDistPx * 1.35) % fgStep + fgStep) % fgStep;
+  const fgOff = ((scrollDistPx * 1.32) % fgStep + fgStep) % fgStep;
 
   ctx.save();
   let slot = 0;
@@ -4028,6 +3930,46 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
 
   const energy = sampleEnergy(audioEnvelope, time, duration);
   const otherCount = scene.otherCharacters?.length || 0;
+  const isInterior = district.isInterior || scene.isInterior;
+
+  const anchors = computeSceneTimelineAnchors(scenes, world.seed);
+  const anchor = anchors[index] || {
+    sceneStartWorldMeters: (world.seed % 97) * 2.5,
+    sceneTotalWalkMeters: 0,
+    sceneEndWorldMeters: (world.seed % 97) * 2.5,
+  };
+  const sceneStartWorldMeters = anchor.sceneStartWorldMeters;
+  const sceneTotalWalkMeters = anchor.sceneTotalWalkMeters;
+  const currentWalkInfo = computeSceneWalkSeconds(scene, localT);
+  const currentSceneWalkMeters =
+    currentWalkInfo.walkedSeconds * getActionMetersPerSecond(scene.action);
+  const scrollMeters = sceneStartWorldMeters + currentSceneWalkMeters;
+
+  const primaryObstacle = scene.obstacles[0] || 'none';
+  const obsWorldMeters = resolveObstacleWorldMeters(
+    scene,
+    primaryObstacle,
+    sceneStartWorldMeters,
+    sceneTotalWalkMeters
+  );
+  const obstacleBoxes = buildSceneObstacleBoxes(
+    scene,
+    sceneWorldObjects,
+    sceneStartWorldMeters,
+    sceneTotalWalkMeters
+  );
+  const hordeSim = evaluateSceneHordeAtTime({
+    scene,
+    sceneIndex: index,
+    totalScenes: scenes.length,
+    localT,
+    time,
+    protagonistWorldMeters: scrollMeters,
+    sceneStartWorldMeters,
+    sceneTotalWalkMeters,
+    isInterior,
+    obstacleBoxes,
+  });
 
   const cam = getCameraFraming(
     scene.camera,
@@ -4041,6 +3983,9 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
       encounterType: scene.encounterType,
       otherCount,
       emotionalState: scene.emotionalState,
+      hasPursuingZombies:
+        hordeSim.mode === 'pursuit-horde' ||
+        Boolean(scene.zombies?.some((z) => z.distanceMeters < 0)),
     }
   );
 
@@ -4049,18 +3994,15 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
   // Midground telephoto lens scale (keeps ruined city skyline visible behind close-ups and medium shots!)
   const midPxPerMeter = basePxPerMeter * (0.9 + Math.max(0, cam.worldScale - 1.0) * 0.28);
   const groundY = height * cam.groundYFrac;
-
-  let scrollMeters = (world.seed % 97) * 2.5;
-  for (let i = 0; i < index && i < scenes.length; i++) {
-    const s = scenes[i];
-    const info = computeSceneWalkSeconds(s, 1.0);
-    scrollMeters += info.walkedSeconds * getActionMetersPerSecond(s.action);
-  }
-  const currentWalkInfo = computeSceneWalkSeconds(scene, localT);
-  const currentSceneWalkMeters = currentWalkInfo.walkedSeconds * getActionMetersPerSecond(scene.action);
-  scrollMeters += currentSceneWalkMeters;
-
   const scrollDistPx = metersToPx(scrollMeters, effectivePxPerMeter) + cam.panOffsetPx;
+  const charX = width * cam.charScreenXFrac;
+  const obsX = worldMetersToScreenX(
+    obsWorldMeters,
+    scrollMeters,
+    charX,
+    effectivePxPerMeter,
+    cam.panOffsetPx
+  );
 
   ctx.save();
   ctx.clearRect(0, 0, width, height);
@@ -4072,18 +4014,31 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     ctx.translate(-width * 0.5, -height * 0.5);
   }
 
-  // 1. Static / Cached Horizon Sky, Sun, Mountains & Landmark
+  // 1a. Static / Cached Horizon Sky & Sun Backdrop
   if (cam.isAnimatedCamera) {
-    drawSkyAndFarLayer(ctx, width, height, groundY, world, district, visualStyle, scaleRef);
+    drawSkyBackdrop(ctx, width, height, groundY, world, district);
   } else {
     const qGround = Math.round(groundY);
-    const cacheKey = `${world.id}:${district.id}:${width}x${height}:${qGround}:${visualStyle}`;
+    const cacheKey = `${world.id}:${district.id}:${width}x${height}:${qGround}:sky`;
     const backdrop = getCachedBackdrop(cacheKey, width, height, (octx, cw, ch) => {
-      drawSkyAndFarLayer(octx, cw, ch, qGround, world, district, visualStyle, scaleRef);
+      drawSkyBackdrop(octx, cw, ch, qGround, world, district);
     });
     if (backdrop) ctx.drawImage(backdrop, 0, 0);
-    else drawSkyAndFarLayer(ctx, width, height, groundY, world, district, visualStyle, scaleRef);
+    else drawSkyBackdrop(ctx, width, height, groundY, world, district);
   }
+
+  // 1b. Far Horizon Parallax Layer (0.12x scrolling mountains, skylines & distant landmarks)
+  drawFarParallaxLayer(
+    ctx,
+    width,
+    height,
+    groundY,
+    scrollDistPx,
+    world,
+    district,
+    visualStyle,
+    scaleRef
+  );
 
   // 2. Dynamic Living Sky: Drifting Clouds, Lightning, Smoke Plumes, Birds & Wildlife
   drawMovingCloudsAndLight(ctx, width, height, groundY, time, world, district, events);
@@ -4101,7 +4056,7 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     localT
   );
 
-  // 3. Midground District-Specific Architecture & Elevated Highway Viaduct
+  // 3. Midground District-Specific Architecture & Elevated Highway Viaduct (0.40x-0.52x parallax)
   drawMidgroundByZone(
     ctx,
     width,
@@ -4127,18 +4082,6 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
   ctx.fillRect(0, groundY - height * 0.3, width, height * 0.32);
   ctx.restore();
 
-  const charX = width * cam.charScreenXFrac;
-  const primaryObstacle = scene.obstacles[0] || 'none';
-  const obsX = resolveObstacleX(
-    scene,
-    primaryObstacle,
-    charX,
-    effectivePxPerMeter,
-    currentWalkInfo.walkedSeconds,
-    currentWalkInfo.totalWalkSeconds,
-    width
-  );
-
   let stepOverLiftMeters = 0;
   if (
     STEP_OVER_OBSTACLES.has(primaryObstacle) &&
@@ -4149,8 +4092,8 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     stepOverLiftMeters = Math.sin(u * Math.PI * 0.5) * 0.42;
   }
 
-  // 4. Near Location Set Piece, Reflective Water, Streetlights & Real-Scale Obstacles
-  drawGroundAndObstacles(
+  // 4a. Near curb buildings (0.84x) & asphalt road surface + streetlights (1.0x)
+  drawGroundAndRoadSurface(
     ctx,
     width,
     height,
@@ -4162,11 +4105,59 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     district,
     scene,
     sceneEnv,
+    scaleRef,
+    events
+  );
+
+  const charState = getCharacterStateAtScene(characterBible, scenes, index);
+  const bibleForScene: CharacterBible = {
+    ...characterBible,
+    condition: charState.condition,
+  };
+  const mood = getMoodAdjustments(scene.lightingMood);
+  const hasWind = events.includes('wind-grass') || events.includes('dust-gusts');
+
+  // 4b. Far-Plane & Back-Lane Midground Pursuers (drawn behind parked vehicles & road wrecks)
+  for (const z of hordeSim.members) {
+    if (z.depthLayer === 'far' || (z.depthLayer === 'mid' && z.laneDepthOffsetM <= 0)) {
+      drawZombieUnit(
+        ctx,
+        width,
+        z,
+        charX,
+        groundY,
+        effectivePxPerMeter,
+        scaleRef,
+        time,
+        localT,
+        isInterior,
+        mood.flashlightBoost,
+        visualStyle,
+        scrollMeters,
+        cam.panOffsetPx
+      );
+    }
+  }
+
+  // 4c. Static World Vehicles, Obstacles & Scene Set Pieces (fixed in worldMetersX, never glued to charX)
+  drawWorldVehiclesAndObstacles(
+    ctx,
+    width,
+    height,
+    groundY,
+    effectivePxPerMeter,
+    time,
+    district,
+    scene,
     sceneWorldObjects,
     scaleRef,
-    events,
     obsX,
-    charX
+    charX,
+    scrollMeters,
+    sceneStartWorldMeters,
+    sceneTotalWalkMeters,
+    cam.panOffsetPx,
+    world.atmosphere.skyHorizon
   );
 
   drawSceneSetPiece(
@@ -4180,30 +4171,48 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     sceneEnv,
     sceneWorldObjects,
     charX,
-    scrollDistPx,
+    scrollMeters,
+    sceneStartWorldMeters,
+    sceneTotalWalkMeters,
+    obsWorldMeters,
+    obsX,
+    cam.panOffsetPx,
     time,
     localT
   );
 
-  // Massive Hilltop Zombie Swarm (Chapter 13) when present
+  // Massive Hilltop Valley Swarm (Chapter 13) flanking strictly from the left road behind him
   if (scene.hordeSwarmCount && scene.hordeSwarmCount > 0) {
-    drawMassiveHilltopSwarm(ctx, width, groundY, effectivePxPerMeter, time, scene.hordeSwarmCount);
+    drawMassiveHilltopSwarm(
+      ctx,
+      width,
+      charX,
+      groundY,
+      effectivePxPerMeter,
+      time,
+      scene.hordeSwarmCount
+    );
   }
 
-  const charState = getCharacterStateAtScene(characterBible, scenes, index);
-  const bibleForScene: CharacterBible = {
-    ...characterBible,
-    condition: charState.condition,
-  };
-  const mood = getMoodAdjustments(scene.lightingMood);
-  const hasWind = events.includes('wind-grass') || events.includes('dust-gusts');
-  const isInterior = district.isInterior || scene.isInterior;
-
-  // 4b. Far/Mid Depth Zombies behind protagonist & set pieces
-  const zombies = scene.zombies || [];
-  for (const z of zombies) {
-    if (z.depthLayer !== 'near') {
-      drawZombieUnit(ctx, z, charX, groundY, effectivePxPerMeter, scaleRef, time, localT, isInterior, mood.flashlightBoost, visualStyle, scrollMeters);
+  // 4d. Front-Lane Midground Zombies weaving past/around obstacles
+  for (const z of hordeSim.members) {
+    if (z.depthLayer === 'mid' && z.laneDepthOffsetM > 0) {
+      drawZombieUnit(
+        ctx,
+        width,
+        z,
+        charX,
+        groundY,
+        effectivePxPerMeter,
+        scaleRef,
+        time,
+        localT,
+        isInterior,
+        mood.flashlightBoost,
+        visualStyle,
+        scrollMeters,
+        cam.panOffsetPx
+      );
     }
   }
 
@@ -4228,13 +4237,19 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     );
   }
 
-  // 5b. Bicycle Continuity (riding, crashing, lying broken next to him, or abandoned behind)
+  // 5b. Bicycle Continuity (riding, crashing, lying broken next to him, or fixed on road behind)
   const bikeState = scene.bicycleState || 'none';
   const bikeAngle = scrollMeters / 0.34;
   if (bikeState !== 'none') {
     const bikeX =
       bikeState === 'abandoned-behind'
-        ? charX - (1.8 + localT * 5.2) * effectivePxPerMeter
+        ? worldMetersToScreenX(
+            sceneStartWorldMeters - 1.55,
+            scrollMeters,
+            charX,
+            effectivePxPerMeter,
+            cam.panOffsetPx
+          )
         : bikeState === 'broken-ground'
         ? charX + 0.55 * effectivePxPerMeter
         : charX;
@@ -4305,9 +4320,24 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
   );
 
   // 5d. Near-depth Zombies drawn in foreground interaction plane
-  for (const z of zombies) {
+  for (const z of hordeSim.members) {
     if (z.depthLayer === 'near') {
-      drawZombieUnit(ctx, z, charX, groundY, effectivePxPerMeter, scaleRef, time, localT, isInterior, mood.flashlightBoost, visualStyle, scrollMeters);
+      drawZombieUnit(
+        ctx,
+        width,
+        z,
+        charX,
+        groundY,
+        effectivePxPerMeter,
+        scaleRef,
+        time,
+        localT,
+        isInterior,
+        mood.flashlightBoost,
+        visualStyle,
+        scrollMeters,
+        cam.panOffsetPx
+      );
     }
   }
 

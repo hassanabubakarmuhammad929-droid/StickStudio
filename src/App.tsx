@@ -81,6 +81,9 @@ export default function App() {
   const lastSceneIdxRef = useRef<number>(-1);
   const delayedSfxSceneRef = useRef<number>(-1);
   const lastStepPulseRef = useRef<number>(0);
+  const stepCountRef = useRef<number>(0);
+  const lastZombiePulseRef = useRef<number>(0);
+  const lastBreathPulseRef = useRef<number>(0);
   const prevProjectIdRef = useRef<string | null>(null);
   const autoPlayNextRef = useRef<boolean>(false);
 
@@ -118,7 +121,8 @@ export default function App() {
                 !p.scenes.some((s) => Boolean(s.looseBackpackStrap)) ||
                 !p.scenes.some((s) => Boolean(s.hordeConfig)) ||
                 p.scenes[0]?.hordeConfig?.pursuitStartTime !== 1 ||
-                !p.scenes.find((s) => s.sceneNumber === 49)?.zombies?.length;
+                !p.scenes.find((s) => s.sceneNumber === 49)?.zombies?.length ||
+                p.scenes.some((s) => s.zombies?.some((z) => z.distanceMeters >= 0));
               if (ecOutdated) {
                 changed = true;
                 const freshEc = createEndlessChaseProject();
@@ -211,6 +215,9 @@ export default function App() {
     timeRef.current = 0;
     lastSceneIdxRef.current = -1;
     delayedSfxSceneRef.current = -1;
+    lastStepPulseRef.current = 0;
+    lastZombiePulseRef.current = 0;
+    lastBreathPulseRef.current = 0;
 
     (async () => {
       const blob = await loadProjectAudioBlob(activeProjectId);
@@ -302,6 +309,9 @@ export default function App() {
           nextT = 0;
           lastSceneIdxRef.current = -1;
           delayedSfxSceneRef.current = -1;
+          lastStepPulseRef.current = 0;
+          lastZombiePulseRef.current = 0;
+          lastBreathPulseRef.current = 0;
           audioEngine.startPlayback(0, activeProject.audioMix);
         } else {
           nextT = activeProject.duration;
@@ -382,8 +392,46 @@ export default function App() {
               : 0.6;
           if (Math.abs(nextT - lastStepPulseRef.current) >= stepInterval) {
             lastStepPulseRef.current = nextT;
+            stepCountRef.current += 1;
             audioEngine.triggerFootstep(
               sc.action,
+              activeProject.audioMix.sfxVolume,
+              activeProject.audioMix.sfxMuted,
+              {
+                isRain: Boolean(sc.environmentalActivity?.includes('rain-puddles')),
+                stepIndex: stepCountRef.current,
+              }
+            );
+          }
+        }
+
+        // Subtle continuous zombie pursuit groans & rasps (never loud or jarring)
+        const hasZombies = (sc.zombies?.length || 0) > 0 || (sc.hordeSwarmCount || 0) > 0;
+        const pursuitStart = sc.hordeConfig?.pursuitStartTime ?? sc.startTime;
+        if (hasZombies && nextT >= pursuitStart + 0.35) {
+          const zInterval = (sc.hordeSwarmCount || 0) >= 24 || (sc.hordeConfig?.minSwarmSize || 0) >= 24 ? 2.45 : 3.45;
+          if (Math.abs(nextT - lastZombiePulseRef.current) >= zInterval) {
+            lastZombiePulseRef.current = nextT;
+            audioEngine.triggerSubtleZombieVoice(
+              sc.emotionalIntensity ?? 0.7,
+              activeProject.audioMix.sfxVolume,
+              activeProject.audioMix.sfxMuted,
+              sc.sceneNumber + Math.floor(nextT)
+            );
+          }
+        }
+
+        // Subtle heavy breathing during sprints or exhaustion
+        if (
+          sc.action === 'sprinting' ||
+          sc.action === 'escaping-danger' ||
+          sc.action === 'exhausted-walking' ||
+          sc.action === 'resting-knees'
+        ) {
+          if (Math.abs(nextT - lastBreathPulseRef.current) >= 1.85) {
+            lastBreathPulseRef.current = nextT;
+            audioEngine.triggerSubtleBreath(
+              sc.emotionalIntensity ?? 0.75,
               activeProject.audioMix.sfxVolume,
               activeProject.audioMix.sfxMuted
             );
@@ -437,7 +485,8 @@ export default function App() {
       existingEc.scenes.length >= 60 &&
       existingEc.worldState &&
       existingEc.scenes[0]?.hordeConfig?.pursuitStartTime === 1 &&
-      Boolean(existingEc.scenes.find((s) => s.sceneNumber === 49)?.zombies?.length)
+      Boolean(existingEc.scenes.find((s) => s.sceneNumber === 49)?.zombies?.length) &&
+      !existingEc.scenes.some((s) => s.zombies?.some((z) => z.distanceMeters >= 0))
         ? existingEc
         : createEndlessChaseProject();
     await saveProject(ec);

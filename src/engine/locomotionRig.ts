@@ -134,6 +134,8 @@ export interface SolvePoseParams {
   zombieGaitAsymmetry?: number;
   interactionMode?: ProtagonistInteractionMode;
   survivorBehavior?: SurvivorEncounterBehavior;
+  vaultProgress?: number; // 0..1 progress strictly across physical obstacle contact span
+  obstacleTopMeters?: number; // height of barrier/sill in meters for grounded hand brace
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -447,6 +449,8 @@ function solveCorePose(params: SolvePoseParams, disableHandOverrides: boolean): 
     zombieGaitAsymmetry = 0,
     interactionMode,
     survivorBehavior,
+    vaultProgress,
+    obstacleTopMeters,
   } = params;
 
   const isInjured =
@@ -544,21 +548,45 @@ function solveCorePose(params: SolvePoseParams, disableHandOverrides: boolean): 
     bodyDrop = 0.22 * m;
     baseLean = 0.44;
   } else if (mode === 'climb-barrier') {
-    const arc = Math.sin(clamp(localT, 0, 1) * Math.PI);
-    jumpLift = arc * 0.68 * m;
-    baseLean = 0.26 + arc * 0.14;
+    const v = clamp(vaultProgress ?? localT, 0, 1);
+    const barrierH = obstacleTopMeters ?? 0.92;
+    if (v < 0.28) {
+      // Stage 1: Approach with trailing foot grounded while torso leans & hand plants on barrier top
+      const p = smoothstep(v / 0.28);
+      jumpLift = lerp(0, 0.12 * m, p);
+      bodyDrop = lerp(0.08 * m, 0.02 * m, p);
+      baseLean = lerp(0.24, 0.44, p);
+    } else if (v < 0.72) {
+      // Stage 2: Weight over braced hands; pelvis clears barrier height naturally (never floating high in air!)
+      const u = (v - 0.28) / 0.44;
+      const arc = Math.sin(u * Math.PI);
+      jumpLift = 0.12 * m + arc * Math.min(0.46, barrierH * 0.48) * m;
+      baseLean = 0.44 + arc * 0.14;
+    } else {
+      // Stage 3: Grounded landing with knee impact absorption
+      const landU = (v - 0.72) / 0.28;
+      jumpLift = lerp(0.12 * m, 0, smoothstep(Math.min(1, landU * 1.4)));
+      bodyDrop = Math.sin(landU * Math.PI) * 0.16 * m;
+      baseLean = lerp(0.38, 0.24, landU);
+    }
   } else if (mode === 'climb-window') {
-    // Climb through broken window -> drop onto platform awkwardly -> stumble low -> stand
-    if (localT < 0.45) {
-      jumpLift = 0.32 * m * (1 - localT / 0.45);
+    // Climb onto sill -> step through frame -> drop & bend knees cleanly onto ground
+    const v = clamp(vaultProgress ?? localT, 0, 1);
+    if (v < 0.32) {
+      const p = smoothstep(v / 0.32);
+      jumpLift = lerp(0, 0.24 * m, p);
       bodyDrop = 0.14 * m;
       baseLean = 0.48;
-    } else if (localT < 0.78) {
-      const landT = (localT - 0.45) / 0.33;
-      bodyDrop = Math.sin(landT * Math.PI) * 0.38 * m;
-      baseLean = 0.32 - landT * 0.14;
+    } else if (v < 0.68) {
+      const u = (v - 0.32) / 0.36;
+      jumpLift = lerp(0.24 * m, 0.34 * m, Math.sin(u * Math.PI));
+      bodyDrop = 0.16 * m;
+      baseLean = lerp(0.48, 0.34, u);
     } else {
-      baseLean = 0.14;
+      const landT = (v - 0.68) / 0.32;
+      jumpLift = lerp(0.22 * m, 0, smoothstep(Math.min(1, landT * 1.6)));
+      bodyDrop = Math.sin(landT * Math.PI) * 0.22 * m;
+      baseLean = lerp(0.32, 0.18, landT);
     }
   } else if (mode === 'rest-knees') {
     bodyDrop = 0.16 * m;
@@ -587,8 +615,25 @@ function solveCorePose(params: SolvePoseParams, disableHandOverrides: boolean): 
     bodyDrop = 1.15 * m;
     baseLean = 1.48;
   } else if (mode === 'jump') {
-    jumpLift = Math.abs(Math.sin(time * 4.5)) * 0.78 * m;
-    baseLean = 0.18;
+    const v = clamp(vaultProgress ?? smoothstep(clamp((localT - 0.14) / 0.72, 0, 1)), 0, 1);
+    if (v < 0.18) {
+      // Grounded gather/push-off crouch
+      const p = v / 0.18;
+      bodyDrop = Math.sin(p * Math.PI * 0.5) * 0.15 * m;
+      jumpLift = 0;
+      baseLean = 0.28;
+    } else if (v < 0.82) {
+      // Parabolic athletic leap over fallen branch / low gap
+      const flight = (v - 0.18) / 0.64;
+      jumpLift = Math.sin(flight * Math.PI) * 0.44 * m;
+      baseLean = lerp(0.30, 0.14, flight);
+    } else {
+      // Grounded landing knee absorption
+      const land = (v - 0.82) / 0.18;
+      jumpLift = 0;
+      bodyDrop = Math.sin(land * Math.PI) * 0.16 * m;
+      baseLean = 0.26;
+    }
   } else if (mode === 'fall') {
     jumpLift = 0.7 * m;
     baseLean = -0.18;
@@ -830,17 +875,53 @@ function solveCorePose(params: SolvePoseParams, disableHandOverrides: boolean): 
     }
 
     if (mode === 'climb-barrier' || mode === 'climb-window') {
-      const alt = sidePhaseOffset === 0 ? 1 : -1;
-      const stepPhase = clamp(localT, 0, 1) * Math.PI * 2 + (alt > 0 ? 0 : Math.PI * 0.75);
-      const targetX = Math.sin(stepPhase) * 0.22 * m + 0.06 * m;
-      const lift = Math.max(0, Math.cos(stepPhase)) * 0.28 * m;
-      const ankleSagY = Math.max(0.16 * m, figureGroundY - ankleSoleClearance - lift - hip.y);
-      const solved = solveTwoBoneLegIK(hip, targetX, ankleSagY, boneLengths.thigh, boneLengths.shin, dir);
-      const toe: Vec2 = {
-        x: solved.ankle.x + boneLengths.foot * 0.85 * dir,
-        y: Math.min(figureGroundY, solved.ankle.y + ankleSoleClearance),
-      };
-      return { hip, knee: solved.knee, ankle: solved.ankle, toe, thighAngle: solved.thighAngle, shinAngle: solved.shinAngle, footAngle: 0.1, isStance: lift < 0.04 * m };
+      const v = clamp(vaultProgress ?? localT, 0, 1);
+      const isLead = sidePhaseOffset === 0;
+      const barrierTopFrac = mode === 'climb-window' ? 1.05 : obstacleTopMeters ?? 0.92;
+
+      if (v < 0.28) {
+        // Stage 1: Trailing leg planted firmly on groundY, lead knee drives up toward barrier top
+        const p = smoothstep(v / 0.28);
+        const footRelX = isLead ? lerp(-0.18 * m, 0.28 * m, p) : lerp(0.12 * m, -0.22 * m, p);
+        const footLift = isLead ? p * Math.min(0.68, barrierTopFrac * 0.72) * m : 0;
+        const ankleSagY = Math.max(0.18 * m, figureGroundY - ankleSoleClearance - footLift - hip.y);
+        const solved = solveTwoBoneLegIK(hip, footRelX, ankleSagY, boneLengths.thigh, boneLengths.shin, dir);
+        const toe: Vec2 = {
+          x: solved.ankle.x + boneLengths.foot * 0.88 * dir,
+          y: Math.min(figureGroundY, solved.ankle.y + ankleSoleClearance),
+        };
+        return { hip, knee: solved.knee, ankle: solved.ankle, toe, thighAngle: solved.thighAngle, shinAngle: solved.shinAngle, footAngle: isLead ? -0.15 : 0, isStance: !isLead };
+      } else if (v < 0.72) {
+        // Stage 2: Tucked knees clearing barrier height smoothly (never stiffly hanging straight!)
+        const u = (v - 0.28) / 0.44;
+        const clearSin = Math.sin(u * Math.PI);
+        const footRelX = isLead
+          ? lerp(0.28 * m, 0.34 * m, u)
+          : lerp(-0.24 * m, 0.16 * m, smoothstep(u));
+        const tuckHeight = isLead
+          ? lerp(0.66, 0.86, clearSin) * m
+          : lerp(0.28, 0.84, clearSin) * m;
+        const targetAnkleY = Math.min(figureGroundY - ankleSoleClearance, figureGroundY - tuckHeight);
+        const ankleSagY = clamp(targetAnkleY - hip.y, 0.14 * m, (boneLengths.thigh + boneLengths.shin) * 0.78);
+        const solved = solveTwoBoneLegIK(hip, footRelX, ankleSagY, boneLengths.thigh, boneLengths.shin, dir);
+        const toe: Vec2 = {
+          x: solved.ankle.x + boneLengths.foot * 0.85 * dir,
+          y: Math.min(figureGroundY, solved.ankle.y + ankleSoleClearance),
+        };
+        return { hip, knee: solved.knee, ankle: solved.ankle, toe, thighAngle: solved.thighAngle, shinAngle: solved.shinAngle, footAngle: 0.12, isStance: false };
+      } else {
+        // Stage 3: Grounded landing absorption onto groundY
+        const landU = (v - 0.72) / 0.28;
+        const footRelX = isLead ? lerp(0.26 * m, 0.18 * m, landU) : lerp(-0.18 * m, -0.14 * m, landU);
+        const trailDropLift = isLead ? 0 : (1 - smoothstep(Math.min(1, landU * 1.5))) * 0.34 * m;
+        const ankleSagY = Math.max(0.18 * m, figureGroundY - ankleSoleClearance - trailDropLift - hip.y);
+        const solved = solveTwoBoneLegIK(hip, footRelX, ankleSagY, boneLengths.thigh, boneLengths.shin, dir);
+        const toe: Vec2 = {
+          x: solved.ankle.x + boneLengths.foot * 0.92 * dir,
+          y: Math.min(figureGroundY, solved.ankle.y + ankleSoleClearance),
+        };
+        return { hip, knee: solved.knee, ankle: solved.ankle, toe, thighAngle: solved.thighAngle, shinAngle: solved.shinAngle, footAngle: 0, isStance: isLead || landU > 0.55 };
+      }
     }
 
     if (mode === 'signal') {
@@ -1019,17 +1100,40 @@ function solveCorePose(params: SolvePoseParams, disableHandOverrides: boolean): 
     }
 
     // Airborne / non-bipedal dynamic modes: Jump, Fall, Slide, Swim
+    if (mode === 'jump') {
+      const v = clamp(vaultProgress ?? smoothstep(clamp((localT - 0.14) / 0.72, 0, 1)), 0, 1);
+      const isLead = sidePhaseOffset === 0;
+      if (v < 0.18 || v >= 0.82) {
+        // Grounded push-off & landing bend cleanly anchored onto figureGroundY
+        const footRelX = isLead ? 0.16 * m : -0.18 * m;
+        const ankleSagY = Math.max(0.18 * m, figureGroundY - ankleSoleClearance - hip.y);
+        const solved = solveTwoBoneLegIK(hip, footRelX, ankleSagY, boneLengths.thigh, boneLengths.shin, dir);
+        const toe: Vec2 = { x: solved.ankle.x + boneLengths.foot * 0.9 * dir, y: figureGroundY };
+        return { hip, knee: solved.knee, ankle: solved.ankle, toe, thighAngle: solved.thighAngle, shinAngle: solved.shinAngle, footAngle: 0, isStance: true };
+      }
+      // Athletic tucked flight over fallen branch/gap
+      const flight = (v - 0.18) / 0.64;
+      const tuck = Math.sin(flight * Math.PI);
+      const footRelX = isLead ? lerp(0.22, 0.34, flight) * m : lerp(-0.28, -0.08, flight) * m;
+      const footHeight = (isLead ? 0.32 + tuck * 0.36 : 0.16 + tuck * 0.42) * m;
+      const ankleSagY = clamp(figureGroundY - ankleSoleClearance - footHeight - hip.y, 0.16 * m, (boneLengths.thigh + boneLengths.shin) * 0.82);
+      const solved = solveTwoBoneLegIK(hip, footRelX, ankleSagY, boneLengths.thigh, boneLengths.shin, dir);
+      const toe: Vec2 = {
+        x: solved.ankle.x + boneLengths.foot * 0.9 * dir,
+        y: Math.min(figureGroundY, solved.ankle.y + ankleSoleClearance),
+      };
+      return { hip, knee: solved.knee, ankle: solved.ankle, toe, thighAngle: solved.thighAngle, shinAngle: solved.shinAngle, footAngle: 0.15, isStance: false };
+    }
+
     const s = Math.sin(sidePhase);
     const c = Math.cos(sidePhase);
     const thighA =
-      mode === 'jump'
-        ? s * 0.42 + 0.35
-        : mode === 'slide'
+      mode === 'slide'
         ? (sidePhaseOffset === 0 ? 1.15 : 0.65)
         : mode === 'swim'
         ? s * 0.36 - 0.3
         : s * 0.28 + 0.12;
-    const kneeFlex = mode === 'jump' ? 0.65 : mode === 'slide' ? 0.25 : 0.42 + Math.max(0, -c) * 0.4;
+    const kneeFlex = mode === 'slide' ? 0.25 : 0.42 + Math.max(0, -c) * 0.4;
     const shinA = thighA - kneeFlex;
     const knee: Vec2 = {
       x: hip.x + Math.sin(thighA) * boneLengths.thigh * dir,
@@ -1131,10 +1235,42 @@ function solveCorePose(params: SolvePoseParams, disableHandOverrides: boolean): 
     }
 
     if (mode === 'climb-barrier' || mode === 'climb-window') {
-      const alt = isLeftArm ? 1 : -1;
-      const armReach = Math.sin(clamp(localT, 0, 1) * Math.PI * 2 + (alt > 0 ? 0 : 1.3));
-      const upperA = 0.95 + armReach * 0.42;
-      const elbowBend = 0.75 - armReach * 0.25;
+      const v = clamp(vaultProgress ?? localT, 0, 1);
+      const barrierTopY = figureGroundY - (mode === 'climb-window' ? 1.12 : obstacleTopMeters ?? 0.92) * m;
+      if (v < 0.74) {
+        // Hands reach forward & DOWN to physically brace on the barrier top (not stiffly in empty air!)
+        const reachWeight = v < 0.25 ? smoothstep(v / 0.25) : 1.0;
+        const braceX = shoulder.x + (isLeftArm ? 0.34 : 0.22) * m * dir;
+        const braceY = clamp(barrierTopY, shoulder.y - 0.15 * m, shoulder.y + (boneLengths.upperArm + boneLengths.foreArm) * 0.92);
+        const wrist: Vec2 = {
+          x: lerp(shoulder.x + 0.18 * m * dir, braceX, reachWeight),
+          y: lerp(shoulder.y + 0.32 * m, braceY, reachWeight),
+        };
+        const elbow: Vec2 = {
+          x: lerp(shoulder.x, wrist.x, 0.5) - 0.06 * m * dir,
+          y: Math.min(wrist.y - 0.08 * m, lerp(shoulder.y, wrist.y, 0.45) - 0.1 * m),
+        };
+        const handTip: Vec2 = { x: wrist.x + 0.08 * m * dir, y: wrist.y + 0.01 * m };
+        const upperA = Math.atan2((elbow.x - shoulder.x) * dir, elbow.y - shoulder.y);
+        const foreA = Math.atan2((wrist.x - elbow.x) * dir, wrist.y - elbow.y);
+        return { shoulder, elbow, wrist, handTip, upperArmAngle: upperA, foreArmAngle: foreA, elbowBendRad: Math.abs(foreA - upperA), wristAngle: foreA };
+      }
+      // Push-off swing upon landing
+      const landU = (v - 0.74) / 0.26;
+      const upperA = lerp(0.55, isLeftArm ? -0.25 : 0.35, landU);
+      const elbowBend = lerp(0.45, 0.95, landU);
+      const foreA = upperA + elbowBend;
+      const elbow: Vec2 = { x: shoulder.x + Math.sin(upperA) * boneLengths.upperArm * dir, y: shoulder.y + Math.cos(upperA) * boneLengths.upperArm };
+      const wrist: Vec2 = { x: elbow.x + Math.sin(foreA) * boneLengths.foreArm * dir, y: elbow.y + Math.cos(foreA) * boneLengths.foreArm };
+      const handTip: Vec2 = { x: wrist.x + Math.sin(foreA) * boneLengths.hand * dir, y: wrist.y + Math.cos(foreA) * boneLengths.hand };
+      return { shoulder, elbow, wrist, handTip, upperArmAngle: upperA, foreArmAngle: foreA, elbowBendRad: elbowBend, wristAngle: foreA };
+    }
+
+    if (mode === 'jump') {
+      const v = clamp(vaultProgress ?? smoothstep(clamp((localT - 0.14) / 0.72, 0, 1)), 0, 1);
+      const drive = Math.sin(v * Math.PI);
+      const upperA = (isLeftArm ? 0.75 : -0.35) * drive + 0.15;
+      const elbowBend = 1.15;
       const foreA = upperA + elbowBend;
       const elbow: Vec2 = { x: shoulder.x + Math.sin(upperA) * boneLengths.upperArm * dir, y: shoulder.y + Math.cos(upperA) * boneLengths.upperArm };
       const wrist: Vec2 = { x: elbow.x + Math.sin(foreA) * boneLengths.foreArm * dir, y: elbow.y + Math.cos(foreA) * boneLengths.foreArm };

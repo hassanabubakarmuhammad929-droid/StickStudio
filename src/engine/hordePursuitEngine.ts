@@ -318,7 +318,9 @@ export function resolveSetPieceWorldMeters(
     case 'residential-alley-containers':
       return sceneStartWorldMeters + sceneTotalWalkMeters * 0.5;
     case 'low-metal-barrier':
-      return scene.action === 'climbing-barrier'
+      return scene.obstacles[0] === 'metal-barrier'
+        ? obsWorldMeters
+        : scene.action === 'climbing-barrier'
         ? sceneStartWorldMeters + sceneTotalWalkMeters * 0.5
         : sceneStartWorldMeters - 1.4;
     case 'collapsed-highway-water':
@@ -552,39 +554,14 @@ export function buildSceneObstacleBoxes(
 }
 
 /**
- * Checks whether a front-positioned zombie (distanceMeters > 0) is explicitly justified
- * by the story/narration (e.g. ambush from side street/car/containers, interior staircase, hiding stealth).
+ * Strictly enforces that NO zombies spawn ahead of the protagonist.
+ * Every zombie across all scenes must pursue or emerge from behind (left side).
  */
 export function isFrontZombieJustified(
-  scene: StoryboardScene,
-  zombie?: SceneZombieUnit
+  _scene: StoryboardScene,
+  _zombie?: SceneZombieUnit
 ): boolean {
-  if (scene.hordeConfig?.allowFrontAmbush) return true;
-  if (scene.action === 'hiding' || scene.isInterior) return true;
-  if (
-    zombie &&
-    (zombie.behavior === 'motionless' ||
-      zombie.behavior === 'behind-door-glass' ||
-      zombie.behavior === 'staircase-descent')
-  ) {
-    return true;
-  }
-  if (
-    scene.obstacles.some(
-      (o) =>
-        o === 'shipping-containers' ||
-        o === 'staircase' ||
-        o === 'locked-door' ||
-        o === 'broken-window' ||
-        o === 'checkpoint-barrier'
-    )
-  ) {
-    return true;
-  }
-  const txt = `${scene.narrationExcerpt} ${scene.newVisualDevelopment || ''} ${scene.animationInstructions || ''}`;
-  return /dead ahead|boxed in|between two|lunges from|behind (?:a |the |parked )?car|side street|intersecting|side entrance|searching|past the gate|springing from|brush|ambush|stairs|top of the stairs/i.test(
-    txt
-  );
+  return false;
 }
 
 const SWARM_TINTS = ['#7F1D1D', '#991B1B', '#334155', '#3F6212', '#44403C', '#1E293B', '#57534E', '#312E81'];
@@ -704,8 +681,8 @@ function solveObstacleAvoidance(
     if (box.isLowBarrier) {
       const modePick = seed % 10;
       if (modePick < 5) {
-        // Climb over low barrier / wreckage
-        yOffsetMeters -= smoothCurve * Math.min(0.95, box.heightMeters * 0.88);
+        // Step/vault cleanly over low barrier / wreckage only while directly crossing it
+        yOffsetMeters -= smoothCurve * Math.min(0.46, box.heightMeters * 0.52);
         speedMultiplier *= 0.65;
         obstacleAction = 'climb';
       } else if (modePick < 8) {
@@ -804,79 +781,75 @@ export function evaluateSceneHordeAtTime(params: {
     const phaseOffset = (seed % 100) * 0.07;
     const spScale = z.speedScale ?? (0.9 + (seed % 26) * 0.012);
 
-    // Enforce strict pursuit behind protagonist unless front ambush is justified
+    // Enforce strict pursuit behind protagonist (zero front zombies anywhere)
     let rawDist = z.distanceMeters;
-    if (rawDist > 0 && !isFrontZombieJustified(scene, z)) {
-      rawDist = -Math.max(2.1, Math.abs(rawDist));
+    if (rawDist >= 0) {
+      rawDist = -Math.max(1.85, Math.abs(rawDist) || 2.4);
     }
 
     let distM = rawDist;
     let resolvedAction: CharacterAction = 'walking';
     let resolvedStumble = false;
     let resolvedReach = 0.68;
-    let extraYOffM = z.yOffsetMeters ?? 0;
+    let extraYOffM = z.yOffsetMeters && z.yOffsetMeters >= -0.6 ? z.yOffsetMeters : 0;
 
     if (z.behavior === 'motionless') {
       resolvedAction = 'looking-around';
       resolvedReach = 0.1;
     } else if (z.behavior === 'emerging') {
       const em = easeInOut(clamp(effectiveLocalT * 1.5, 0, 1));
-      const dir = rawDist <= 0 ? 1 : -1;
-      distM = lerp(rawDist - 1.15 * dir, rawDist, em);
+      distM = lerp(rawDist - 1.15, rawDist, em);
       resolvedAction = effectiveLocalT > 0.08 ? 'running' : 'walking';
     } else if (z.behavior === 'running' || z.behavior === 'swarming') {
-      const dir = rawDist <= 0 ? 1 : -1;
       const catchup = lerp(-0.55, 0.9, surgeCurve) * spScale;
       const stride = Math.sin(time * 2.9 + phaseOffset) * 0.15;
-      distM += (catchup + stride) * dir;
+      distM += catchup + stride;
       resolvedAction = 'running';
       resolvedReach = 0.88 + (seed % 3) * 0.05;
     } else if (z.behavior === 'limping') {
-      const dir = rawDist <= 0 ? 1 : -1;
-      distM += lerp(-0.28, 0.36, surgeCurve) * dir;
+      distM += lerp(-0.28, 0.36, surgeCurve);
       resolvedAction = 'injured-walking';
       resolvedReach = 0.64;
     } else if (z.behavior === 'stumbling') {
-      const dir = rawDist <= 0 ? 1 : -1;
       // Independent stumble + fall + recovery cadence per zombie
       const stumbleWave = Math.sin(time * 2.1 + phaseOffset * 1.4);
       resolvedStumble = (localT > 0.28 && localT < 0.64 && seed % 2 === 0) || stumbleWave > 0.68;
-      distM += lerp(-0.4, resolvedStumble ? 0.08 : 0.72, surgeCurve) * dir;
+      distM += lerp(-0.4, resolvedStumble ? 0.08 : 0.72, surgeCurve);
       resolvedAction = resolvedStumble ? 'exhausted-walking' : 'running';
       resolvedReach = 0.76;
     } else if (z.behavior === 'reaching') {
-      const dir = rawDist <= 0 ? 1 : -1;
-      distM += lerp(-0.35, 0.55, surgeCurve) * dir;
+      distM += lerp(-0.35, 0.55, surgeCurve);
       resolvedAction = 'running';
       resolvedReach = 1.0;
     } else if (z.behavior === 'climbing-barrier') {
-      resolvedAction = 'climbing-barrier';
-      extraYOffM -= Math.sin(clamp(localT, 0, 1) * Math.PI) * 0.75;
+      // Run on ground; solveObstacleAvoidance triggers actual climb only over barrier coordinates
+      distM += lerp(-0.4, 0.65, surgeCurve) * spScale;
+      resolvedAction = 'running';
+      resolvedReach = 0.85;
     } else if (z.behavior === 'staircase-descent') {
       const desc = easeInOut(clamp(localT, 0, 1));
-      distM = lerp(rawDist + 1.8, rawDist - 0.4, desc);
-      extraYOffM = -lerp(2.4, 0.35, desc);
-      resolvedAction = 'walking';
+      distM = lerp(rawDist - 1.6, rawDist + 0.4, desc);
+      extraYOffM = 0;
+      resolvedAction = 'running';
     } else if (z.behavior === 'behind-door-glass') {
       resolvedAction = 'looking-around';
-      extraYOffM = -0.1;
+      extraYOffM = 0;
       resolvedReach = 0.9;
     } else if (z.behavior === 'searching') {
-      distM += Math.sin(time * 1.4 + phaseOffset) * 0.9;
+      distM += Math.sin(time * 1.4 + phaseOffset) * 0.55 - 0.35;
       resolvedAction = 'walking';
       resolvedReach = 0.65;
     }
 
-    // Clamp procedural/pursuing zombies strictly behind protagonist (never pop ahead of him)
-    if (rawDist <= 0 && distM > -0.95 && z.behavior !== 'behind-door-glass') {
-      distM = -0.95 - (seed % 7) * 0.08;
+    // Clamp ALL zombies strictly behind protagonist (never pop ahead of him)
+    if (distM > -1.05) {
+      distM = -1.05 - (seed % 7) * 0.1;
     }
 
     const initialWorldM = protagonistWorldMeters + distM;
     const obsSolve =
       z.behavior === 'motionless' ||
-      z.behavior === 'behind-door-glass' ||
-      z.behavior === 'staircase-descent'
+      z.behavior === 'behind-door-glass'
         ? {
             adjustedWorldM: initialWorldM,
             laneDepthOffsetM: baseLaneM,
@@ -887,8 +860,9 @@ export function evaluateSceneHordeAtTime(params: {
           }
         : solveObstacleAvoidance(initialWorldM, seed, time, obstacleBoxes, baseLaneM);
 
-    const finalRelDistM = obsSolve.adjustedWorldM - protagonistWorldMeters;
-    const facingDir: 1 | -1 = finalRelDistM <= 0 ? 1 : -1;
+    const clampedWorldM = Math.min(obsSolve.adjustedWorldM, protagonistWorldMeters - 0.95);
+    const finalRelDistM = clampedWorldM - protagonistWorldMeters;
+    const facingDir: 1 | -1 = 1;
     const isClimbing = obsSolve.obstacleAction === 'climb';
     const finalAction: CharacterAction = isClimbing
       ? 'climbing-barrier'
@@ -910,7 +884,7 @@ export function evaluateSceneHordeAtTime(params: {
     return {
       ...z,
       distanceMeters: Number(finalRelDistM.toFixed(3)),
-      worldMetersX: Number(obsSolve.adjustedWorldM.toFixed(3)),
+      worldMetersX: Number(clampedWorldM.toFixed(3)),
       relDistMeters: Number(finalRelDistM.toFixed(3)),
       facingDir,
       laneDepthOffsetM: obsSolve.laneDepthOffsetM,
@@ -1087,16 +1061,16 @@ export function validateProjectAnimation(project: StoryProject): AnimationValida
       }
     }
 
-    // Rule 4 & 5: Authored front zombies must have explicit narrative justification
+    // Rule 4 & 5: Zero front zombies — all zombies must stay strictly behind protagonist
     for (const z of sc.zombies || []) {
-      if (z.distanceMeters > 0 && !isFrontZombieJustified(sc, z)) {
+      if (z.distanceMeters >= 0) {
         issues.push({
           id: `val-front-${sc.id}-${z.id}`,
           rule: 'no-unmotivated-front-spawn',
           severity: 'warning',
           sceneId: sc.id,
           sceneNumber: sc.sceneNumber,
-          message: `Scene ${sc.sceneNumber}: Zombie "${z.id}" spawned ahead (+${z.distanceMeters}m) without story ambush/blockade justification.`,
+          message: `Scene ${sc.sceneNumber}: Zombie "${z.id}" spawned ahead (${z.distanceMeters}m); all zombies must pursue from behind.`,
         });
       }
     }
@@ -1115,21 +1089,21 @@ export function validateProjectAnimation(project: StoryProject): AnimationValida
       obstacleBoxes,
     });
 
+    const invalidBehindAll = sim.members.filter(
+      (m) => m.relDistMeters >= 0 || m.facingDir !== 1
+    );
+    if (invalidBehindAll.length > 0) {
+      issues.push({
+        id: `val-dir-${sc.id}`,
+        rule: 'horde-behind-protagonist',
+        severity: 'warning',
+        sceneId: sc.id,
+        sceneNumber: sc.sceneNumber,
+        message: `Scene ${sc.sceneNumber}: ${invalidBehindAll.length} zombie(s) drifted ahead of protagonist or inverted chase direction.`,
+      });
+    }
+
     if (sim.mode === 'pursuit-horde') {
-      // Rule 1 & 2: Pursuing zombies behind protagonist & facing right (+1)
-      const invalidBehind = sim.members.filter(
-        (m) => m.isProceduralSwarm && (m.relDistMeters >= 0 || m.facingDir !== 1)
-      );
-      if (invalidBehind.length > 0) {
-        issues.push({
-          id: `val-dir-${sc.id}`,
-          rule: 'horde-behind-protagonist',
-          severity: 'warning',
-          sceneId: sc.id,
-          sceneNumber: sc.sceneNumber,
-          message: `Scene ${sc.sceneNumber}: ${invalidBehind.length} swarm zombie(s) drifted ahead of protagonist or inverted chase direction.`,
-        });
-      }
 
       // Rule 3: Minimum horde density for pursuit scenes
       const minExpected = sc.startTime < 55 ? 6 : 14;
@@ -1186,10 +1160,10 @@ export function autoCorrectStoryboardForPursuit(project: StoryProject): Storyboa
     let nextZombies = sc.zombies;
     if (sc.zombies && sc.zombies.length > 0) {
       nextZombies = sc.zombies.map((z, zi) => {
-        if (z.distanceMeters > 0 && !isFrontZombieJustified(sc, z)) {
+        if (z.distanceMeters >= 0) {
           return {
             ...z,
-            distanceMeters: -Number((2.4 + zi * 1.15).toFixed(2)),
+            distanceMeters: -Number((2.2 + zi * 1.15).toFixed(2)),
           };
         }
         return z;
@@ -1216,6 +1190,10 @@ export function autoCorrectStoryboardForPursuit(project: StoryProject): Storyboa
     }
 
     let nextHordeConfig = sc.hordeConfig;
+    if (nextHordeConfig?.allowFrontAmbush) {
+      const { allowFrontAmbush: _removed, ...restCfg } = nextHordeConfig;
+      nextHordeConfig = Object.keys(restCfg).length > 0 ? restCfg : undefined;
+    }
     if (idx === 0 && storyHasAnyZombies && !sc.isInterior) {
       nextHordeConfig = {
         ...nextHordeConfig,

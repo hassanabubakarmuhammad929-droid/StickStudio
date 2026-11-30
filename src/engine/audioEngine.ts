@@ -339,7 +339,12 @@ class StudioAudioEngine {
     }
   }
 
-  public triggerFootstep(action: CharacterAction, volume: number, muted: boolean): void {
+  public triggerFootstep(
+    action: CharacterAction,
+    volume: number,
+    muted: boolean,
+    opts?: { isRain?: boolean; stepIndex?: number }
+  ): void {
     if (muted || volume <= 0.01) return;
     if (isCyclingAction(action)) {
       this.triggerCycleTick(action, volume, muted);
@@ -352,10 +357,49 @@ class StudioAudioEngine {
     if (!this.masterGain || ctx.state !== 'running') return;
 
     const now = ctx.currentTime;
+    const isRunning = action === 'running';
+    const isSprinting = action === 'sprinting' || action === 'escaping-danger';
     const out = ctx.createGain();
-    out.gain.value = volume * 0.3;
+    out.gain.value = volume * (isSprinting ? 0.34 : isRunning ? 0.31 : 0.26);
     out.connect(this.masterGain);
-    this.scheduleFootstepAtTime(ctx, out, now, action === 'swimming');
+    this.scheduleFootstepAtTime(ctx, out, now, {
+      isWater: action === 'swimming',
+      isRunning,
+      isSprinting,
+      isRain: Boolean(opts?.isRain),
+      stepIndex: opts?.stepIndex ?? 0,
+    });
+  }
+
+  public triggerSubtleZombieVoice(
+    intensity: number,
+    volume: number,
+    muted: boolean,
+    variant = 0
+  ): void {
+    if (muted || volume <= 0.01) return;
+    const ctx = this.ensureContext();
+    if (!this.masterGain || ctx.state !== 'running') return;
+
+    const out = ctx.createGain();
+    out.gain.value = volume * (0.14 + Math.min(0.1, intensity * 0.08));
+    out.connect(this.masterGain);
+    this.scheduleZombieVoiceAtTime(ctx, out, ctx.currentTime, intensity, variant);
+  }
+
+  public triggerSubtleBreath(
+    intensity: number,
+    volume: number,
+    muted: boolean
+  ): void {
+    if (muted || volume <= 0.01) return;
+    const ctx = this.ensureContext();
+    if (!this.masterGain || ctx.state !== 'running') return;
+
+    const out = ctx.createGain();
+    out.gain.value = volume * (0.13 + Math.min(0.08, intensity * 0.06));
+    out.connect(this.masterGain);
+    this.scheduleBreathAtTime(ctx, out, ctx.currentTime);
   }
 
   public triggerCycleTick(action: CharacterAction, volume: number, muted: boolean): void {
@@ -407,33 +451,139 @@ class StudioAudioEngine {
     ctx: BaseAudioContext,
     out: AudioNode,
     t: number,
-    isWater: boolean
+    opts:
+      | boolean
+      | {
+          isWater?: boolean;
+          isRunning?: boolean;
+          isSprinting?: boolean;
+          isRain?: boolean;
+          stepIndex?: number;
+        }
   ): void {
+    const cfg = typeof opts === 'boolean' ? { isWater: opts } : opts;
+    const isWater = Boolean(cfg.isWater);
+    const isRain = Boolean(cfg.isRain);
+    const isFast = Boolean(cfg.isRunning || cfg.isSprinting);
+    const alt = (cfg.stepIndex ?? 0) % 2 === 0 ? 1.0 : 0.93;
+
+    // 1. Heel-strike low-mid sole impact (punchier when running/sprinting)
     const osc = ctx.createOscillator();
     const stepG = ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(isWater ? 150 : 102, t);
-    osc.frequency.exponentialRampToValueAtTime(34, t + 0.07);
-    stepG.gain.setValueAtTime(0.24, t);
-    stepG.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+    const startHz = (isWater ? 148 : cfg.isSprinting ? 132 : cfg.isRunning ? 116 : 96) * alt;
+    osc.frequency.setValueAtTime(startHz, t);
+    osc.frequency.exponentialRampToValueAtTime(34, t + (isFast ? 0.055 : 0.072));
+    stepG.gain.setValueAtTime(cfg.isSprinting ? 0.3 : cfg.isRunning ? 0.26 : 0.2, t);
+    stepG.gain.exponentialRampToValueAtTime(0.001, t + (isFast ? 0.068 : 0.085));
     osc.connect(stepG);
     stepG.connect(out);
     osc.start(t);
-    osc.stop(t + 0.09);
+    osc.stop(t + 0.095);
 
-    const noise = this.createNoiseSource(ctx, isWater ? 0.14 : 0.07);
+    // 2. Asphalt / gravel sole scuff burst
+    const scuffDur = isWater ? 0.14 : isRain ? 0.105 : isFast ? 0.06 : 0.07;
+    const noise = this.createNoiseSource(ctx, scuffDur);
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.value = isWater ? 1350 : 950;
-    filter.Q.value = 1.2;
+    filter.frequency.value = (isWater ? 1350 : isRain ? 1480 : isFast ? 1120 : 860) * alt;
+    filter.Q.value = isRain || isWater ? 0.95 : 1.3;
     const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(isWater ? 0.25 : 0.12, t);
-    nGain.gain.exponentialRampToValueAtTime(0.001, t + (isWater ? 0.13 : 0.065));
+    const scuffGain = isWater ? 0.24 : isRain ? 0.17 : cfg.isSprinting ? 0.16 : 0.11;
+    nGain.gain.setValueAtTime(scuffGain, t);
+    nGain.gain.exponentialRampToValueAtTime(0.001, t + scuffDur * 0.92);
     noise.connect(filter);
     filter.connect(nGain);
     nGain.connect(out);
     noise.start(t);
-    noise.stop(t + (isWater ? 0.14 : 0.07));
+    noise.stop(t + scuffDur);
+  }
+
+  private scheduleZombieVoiceAtTime(
+    ctx: BaseAudioContext,
+    out: AudioNode,
+    t: number,
+    intensity: number,
+    variant = 0
+  ): void {
+    const dur = 0.62 + (variant % 3) * 0.18;
+    const baseHz = 74 + (variant % 5) * 9;
+
+    // Dual slightly-detuned vocal folds routed through dual throat/mouth bandpass formants
+    const throatBp = ctx.createBiquadFilter();
+    throatBp.type = 'bandpass';
+    throatBp.frequency.value = 285 + (variant % 3) * 35;
+    throatBp.Q.value = 2.4;
+
+    const mouthBp = ctx.createBiquadFilter();
+    mouthBp.type = 'bandpass';
+    mouthBp.frequency.value = 610 + (variant % 4) * 55;
+    mouthBp.Q.value = 1.9;
+
+    const warmLp = ctx.createBiquadFilter();
+    warmLp.type = 'lowpass';
+    warmLp.frequency.value = 880;
+    throatBp.connect(warmLp);
+    mouthBp.connect(warmLp);
+    warmLp.connect(out);
+
+    const oscA = ctx.createOscillator();
+    const oscB = ctx.createOscillator();
+    const g = ctx.createGain();
+    oscA.type = 'sawtooth';
+    oscB.type = 'triangle';
+    oscA.frequency.setValueAtTime(baseHz, t);
+    oscA.frequency.linearRampToValueAtTime(baseHz * 1.24, t + dur * 0.28);
+    oscA.frequency.exponentialRampToValueAtTime(Math.max(46, baseHz * 0.68), t + dur);
+    oscB.frequency.setValueAtTime(baseHz * 1.045, t);
+    oscB.frequency.exponentialRampToValueAtTime(Math.max(48, baseHz * 0.72), t + dur);
+
+    const peak = 0.14 + Math.min(0.09, intensity * 0.08);
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(peak, t + 0.12);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+
+    oscA.connect(g);
+    oscB.connect(g);
+    g.connect(throatBp);
+    g.connect(mouthBp);
+    oscA.start(t);
+    oscB.start(t);
+    oscA.stop(t + dur + 0.03);
+    oscB.stop(t + dur + 0.03);
+
+    // Subtle breathy guttural air rasp
+    const rasp = this.createNoiseSource(ctx, dur);
+    const rg = ctx.createGain();
+    rg.gain.setValueAtTime(0.001, t);
+    rg.gain.linearRampToValueAtTime(0.055, t + 0.14);
+    rg.gain.exponentialRampToValueAtTime(0.001, t + dur * 0.95);
+    rasp.connect(rg);
+    rg.connect(mouthBp);
+    rasp.start(t);
+    rasp.stop(t + dur);
+  }
+
+  private scheduleBreathAtTime(
+    ctx: BaseAudioContext,
+    out: AudioNode,
+    t: number
+  ): void {
+    const noise = this.createNoiseSource(ctx, 0.28);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(640, t);
+    bp.frequency.exponentialRampToValueAtTime(420, t + 0.25);
+    bp.Q.value = 1.7;
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.001, t);
+    ng.gain.linearRampToValueAtTime(0.11, t + 0.06);
+    ng.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+    noise.connect(bp);
+    bp.connect(ng);
+    ng.connect(out);
+    noise.start(t);
+    noise.stop(t + 0.28);
   }
 
   public triggerSfx(type: SfxCueType, volume: number, muted: boolean): void {
@@ -654,24 +804,7 @@ class StudioAudioEngine {
     }
 
     if (type === 'zombie-growl') {
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 540;
-      lp.connect(out);
-
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(112, now);
-      osc.frequency.linearRampToValueAtTime(145, now + 0.28);
-      osc.frequency.exponentialRampToValueAtTime(68, now + 0.95);
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(0.2, now + 0.14);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.98);
-      osc.connect(g);
-      g.connect(lp);
-      osc.start(now);
-      osc.stop(now + 1.0);
+      this.scheduleZombieVoiceAtTime(ctx, out, now, 0.75, Math.floor(now * 10) % 5);
       return;
     }
 
@@ -876,11 +1009,19 @@ class StudioAudioEngine {
     const offline = new OfflineAudioContext(1, Math.ceil(sampleRate * dur), sampleRate);
 
     const stepBus = offline.createGain();
-    stepBus.gain.value = 0.28;
+    stepBus.gain.value = 0.29;
     stepBus.connect(offline.destination);
 
+    const hordeBus = offline.createGain();
+    hordeBus.gain.value = 0.19;
+    hordeBus.connect(offline.destination);
+
+    const breathBus = offline.createGain();
+    breathBus.gain.value = 0.14;
+    breathBus.connect(offline.destination);
+
     const sfxBus = offline.createGain();
-    sfxBus.gain.value = 0.5;
+    sfxBus.gain.value = 0.46;
     sfxBus.connect(offline.destination);
 
     for (const sc of scenes) {
@@ -888,6 +1029,10 @@ class StudioAudioEngine {
       const sEnd = Math.min(dur, sc.endTime);
       const sDur = sEnd - sStart;
       if (sDur <= 0.1) continue;
+
+      const isRain = Boolean(sc.environmentalActivity?.includes('rain-puddles'));
+      const isRunning = sc.action === 'running';
+      const isSprinting = sc.action === 'sprinting' || sc.action === 'escaping-danger';
 
       if (sc.sfxCue !== 'none' && sc.sfxCue !== 'footsteps') {
         const isDistantCue =
@@ -910,12 +1055,8 @@ class StudioAudioEngine {
       } else if (isMovingAction(sc.action)) {
         const hasHardStop = HARD_STOP_OBSTACLES.has(sc.obstacles[0] || 'none');
         const activeWalkEnd = hasHardStop ? sStart + sDur * 0.62 : sEnd;
-        const stepInterval =
-          sc.action === 'sprinting' || sc.action === 'escaping-danger'
-            ? 0.34
-            : sc.action === 'running'
-            ? 0.42
-            : 0.6;
+        const stepInterval = isSprinting ? 0.34 : isRunning ? 0.42 : 0.6;
+        let stepIdx = 0;
         for (let t = sStart + 0.15; t < activeWalkEnd - 0.15; t += stepInterval) {
           const localT = (t - sStart) / sDur;
           const isSirenPaused =
@@ -924,8 +1065,33 @@ class StudioAudioEngine {
             localT >= 0.22 &&
             localT <= 0.38;
           if (!isSirenPaused) {
-            this.scheduleFootstepAtTime(offline, stepBus, t, sc.action === 'swimming');
+            this.scheduleFootstepAtTime(offline, stepBus, t, {
+              isWater: sc.action === 'swimming',
+              isRunning,
+              isSprinting,
+              isRain,
+              stepIndex: stepIdx++,
+            });
           }
+        }
+      }
+
+      // Subtle continuous chasing zombie murmurs / groans across pursuit scenes
+      const hasZombies = (sc.zombies?.length || 0) > 0 || (sc.hordeSwarmCount || 0) > 0;
+      if (hasZombies) {
+        const pursuitStart = sc.hordeConfig?.pursuitStartTime ?? sStart;
+        const zStart = Math.max(sStart + 0.6, pursuitStart + 0.25);
+        const interval = (sc.hordeSwarmCount || 0) >= 24 || (sc.hordeConfig?.minSwarmSize || 0) >= 24 ? 2.4 : 3.4;
+        let zv = sc.sceneNumber;
+        for (let t = zStart; t < sEnd - 0.75; t += interval) {
+          this.scheduleZombieVoiceAtTime(offline, hordeBus, t, sc.emotionalIntensity ?? 0.7, zv++);
+        }
+      }
+
+      // Subtle heavy breathing during sprints or exhausted moments
+      if (isSprinting || sc.action === 'exhausted-walking' || sc.action === 'resting-knees') {
+        for (let t = sStart + 0.9; t < sEnd - 0.4; t += 1.85) {
+          this.scheduleBreathAtTime(offline, breathBus, t);
         }
       }
     }

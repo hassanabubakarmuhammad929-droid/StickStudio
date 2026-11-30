@@ -2470,6 +2470,8 @@ interface ExpressiveFigureState {
   zombieGaitAsymmetry?: number;
   interactionMode?: ProtagonistInteractionMode;
   survivorBehavior?: SurvivorEncounterBehavior;
+  vaultProgress?: number;
+  obstacleTopMeters?: number;
 }
 
 function drawCarriedPropInHand(
@@ -2633,6 +2635,8 @@ function drawStickFigure(
     zombieGaitAsymmetry: expr.zombieGaitAsymmetry,
     interactionMode: expr.interactionMode,
     survivorBehavior: expr.survivorBehavior,
+    vaultProgress: expr.vaultProgress,
+    obstacleTopMeters: expr.obstacleTopMeters,
   });
 
   const hipPos = pose.pelvis;
@@ -2664,11 +2668,13 @@ function drawStickFigure(
     ctx.fill();
   }
 
-  // Ground shadow anchored strictly under planted foot / pelvis at figureGroundY
+  // Ground shadow anchored strictly on true groundY (never floating in mid-air!)
   const shadowCenterX = lerp(hipPos.x, (pose.legL.ankle.x + pose.legR.ankle.x) * 0.5, 0.45);
-  ctx.fillStyle = 'rgba(0,0,0,0.48)';
+  const lowestFootY = Math.max(pose.legL.toe.y, pose.legR.toe.y);
+  const airHeightFrac = clamp((groundY - lowestFootY) / (0.85 * m), 0, 1);
+  ctx.fillStyle = `rgba(0,0,0,${(0.48 - airHeightFrac * 0.22).toFixed(2)})`;
   ctx.beginPath();
-  ctx.ellipse(shadowCenterX, figureGroundY + 2, 0.36 * m, 0.07 * m, 0, 0, Math.PI * 2);
+  ctx.ellipse(shadowCenterX, groundY + 2, (0.36 - airHeightFrac * 0.11) * m, (0.07 - airHeightFrac * 0.02) * m, 0, 0, Math.PI * 2);
   ctx.fill();
 
   // Wind-fluttered scarf or backpack strap
@@ -3649,6 +3655,8 @@ function drawZombieUnit(
       zombieStumble: zombie.resolvedStumble,
       zombieJawOpen: zombie.jawOpen ?? zombie.behavior !== 'motionless',
       zombieGaitAsymmetry: asym,
+      vaultProgress: zombie.resolvedAction === 'climbing-barrier' ? ((time * 1.1 + phaseOffset) % 1) : undefined,
+      obstacleTopMeters: 0.85,
     }
   );
 }
@@ -4085,11 +4093,14 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
   let stepOverLiftMeters = 0;
   if (
     STEP_OVER_OBSTACLES.has(primaryObstacle) &&
+    scene.action !== 'climbing-barrier' &&
+    scene.action !== 'climbing-window' &&
+    scene.action !== 'jumping' &&
     getActionMetersPerSecond(scene.action) > 0.05 &&
-    Math.abs(obsX - charX) < 1.15 * effectivePxPerMeter
+    Math.abs(obsX - charX) < 0.95 * effectivePxPerMeter
   ) {
-    const u = 1 - Math.abs(obsX - charX) / (1.15 * effectivePxPerMeter);
-    stepOverLiftMeters = Math.sin(u * Math.PI * 0.5) * 0.42;
+    const u = 1 - Math.abs(obsX - charX) / (0.95 * effectivePxPerMeter);
+    stepOverLiftMeters = Math.sin(u * Math.PI * 0.5) * 0.18;
   }
 
   // 4a. Near curb buildings (0.84x) & asphalt road surface + streetlights (1.0x)
@@ -4275,12 +4286,42 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
     localT >= 0.28;
   const isDangerousStepBack =
     (scene.encounterType === 'dangerous' || scene.protagonistInteraction === 'reluctant-leave') && localT >= 0.45;
-  const protagonistAction =
+  let protagonistAction: CharacterAction =
     scene.protagonistInteraction === 'reluctant-leave' && localT >= 0.55
       ? 'running'
       : isHelpingNow
       ? 'crouching'
       : scene.action;
+
+  // Grounded obstacle traversal: only trigger climbing-barrier / jumping vault kinematics when
+  // physically crossing the obstacle box — stay 100% grounded running before & after!
+  const dxObsMeters = obsWorldMeters - scrollMeters;
+  let vaultProgress: number | undefined;
+  let obstacleTopMeters: number | undefined;
+
+  if (protagonistAction === 'climbing-barrier') {
+    const climbHalfSpanM = 1.25;
+    if (Math.abs(dxObsMeters) <= climbHalfSpanM) {
+      vaultProgress = clamp((climbHalfSpanM - dxObsMeters) / (climbHalfSpanM * 2), 0, 1);
+      obstacleTopMeters = primaryObstacle === 'concrete-barrier' ? 0.96 : 0.88;
+    } else {
+      protagonistAction = 'running';
+    }
+  } else if (protagonistAction === 'jumping') {
+    if (primaryObstacle !== 'none') {
+      const jumpHalfSpanM = 1.45;
+      if (Math.abs(dxObsMeters) <= jumpHalfSpanM) {
+        vaultProgress = clamp((jumpHalfSpanM - dxObsMeters) / (jumpHalfSpanM * 2), 0, 1);
+      } else {
+        protagonistAction = 'running';
+      }
+    } else {
+      vaultProgress = clamp((localT - 0.15) / 0.7, 0, 1);
+    }
+  } else if (protagonistAction === 'climbing-window') {
+    vaultProgress = clamp((localT - 0.12) / 0.72, 0, 1);
+    obstacleTopMeters = 1.12;
+  }
 
   drawStickFigure(
     ctx,
@@ -4316,6 +4357,8 @@ export function renderStoryFrame(params: RenderStoryFrameParams): void {
       headLowered: scene.headLowered,
       looseBackpackStrap: Boolean(scene.looseBackpackStrap || charState.looseBackpackStrap),
       interactionMode: scene.protagonistInteraction,
+      vaultProgress,
+      obstacleTopMeters,
     }
   );
 

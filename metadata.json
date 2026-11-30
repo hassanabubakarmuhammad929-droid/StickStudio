@@ -1,0 +1,10 @@
+{
+  "name": "Remix Remix StickForge Studio",
+  "description": "Remake stick figure animation videos with custom lighting, environments, character styles, voiceovers, and procedural soundscapes.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
